@@ -199,7 +199,9 @@ class Payneteasy extends Controller {
             }
         } catch (\Exception $e) {
             $this->logger->write($e->getMessage());
-            $this->session->data['error'] = $e->getMessage();
+            // The customer sees a neutral message: the details (gateway or network errors) go to the log only
+            $this->load->language('extension/payneteasy/payment/payneteasy');
+            $this->session->data['error'] = $this->language->get('text_fail');
             $this->response->redirect($this->url->link('checkout/failure', '', true));
         }
     }
