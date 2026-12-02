@@ -8,6 +8,11 @@ use \Payneteasy\Classes\PaynetApi,
     \Opencart\System\Engine\Controller;
 
 class Payneteasy extends Controller {
+    /**
+     * How long a started payment is opened again instead of a new sale
+     */
+    private const OPEN_ATTEMPT_SECONDS = 900;
+
   
     private $logger;
 
@@ -93,6 +98,68 @@ class Payneteasy extends Controller {
                 throw new \Exception($this->language->get('error_order_not_found'));
             }
 
+            // A double click or a repeated confirm must not start a second sale the
+            // customer could pay as well: the order is locked while it is checked and sent
+            $sale_lock = $this->db->escape($this->orderLockName((int)$order_id));
+            $locked = $this->db->query("SELECT GET_LOCK('" . $sale_lock . "', 0) AS `locked`");
+            if ((int)($locked->row['locked'] ?? 0) !== 1) {
+                $this->response->redirect($this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id);
+                return;
+            }
+            try {
+                $open = $this->getOpenAttempt((int)$order_id);
+                if ($open !== null) {
+                    $this->response->redirect($open);
+                    return;
+                }
+                $this->startSale($order_id, $order_info);
+            } finally {
+                $this->db->query("SELECT RELEASE_LOCK('" . $sale_lock . "')");
+            }
+        } catch (\Exception $e) {
+            $this->logger->write($e->getMessage());
+            // The customer sees a neutral message: the details (gateway or network errors) go to the log only
+            $this->load->language('extension/payneteasy/payment/payneteasy');
+            $this->session->data['error'] = $this->language->get('text_fail');
+            $this->response->redirect($this->url->link('checkout/failure', '', true));
+        }
+    }
+
+    /**
+     * Where a repeated confirm goes instead of a new sale: the result page when the order
+     * has an approved payment, or the payment started less than OPEN_ATTEMPT_SECONDS ago
+     * (its form for the payment form). Null: a new sale may be started.
+     */
+    private function getOpenAttempt(int $order_id): ?string {
+        $this->ensurePaymentsTable();
+        $result_page = $this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id;
+
+        $row = $this->db->query("SELECT redirect_url, created FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id DESC LIMIT 1")->row;
+        if (!$row) {
+            return null;
+        }
+
+        $action_url = $this->config->get('payment_payneteasy_test_mode') == true
+            ? $this->config->get('payment_payneteasy_sandbox_url')
+            : $this->config->get('payment_payneteasy_live_url');
+        $status = trim((string)($this->getPaymentStatus($order_id, $this->getPaynetApi(), (string)$action_url)['status'] ?? ''));
+        if ($status === 'approved') {
+            return $result_page;
+        }
+        if ($status !== 'processing' || time() - (int)($row['created'] ?? 0) > self::OPEN_ATTEMPT_SECONDS) {
+            return null;
+        }
+
+        $form = (string)($row['redirect_url'] ?? '');
+        return ($this->config->get('payment_payneteasy_payment_method') == 'form' && strpos($form, 'https://') === 0)
+            ? $form
+            : $result_page;
+    }
+
+    /**
+     * Sends the sale of the order and sends the customer to the payment form or the result page.
+     */
+    private function startSale($order_id, array $order_info): void {
             $keys = [
                 'card_number',
                 'printed_name',
@@ -185,7 +252,9 @@ class Payneteasy extends Controller {
             // Every attempt is kept: the customer may pay in an older tab
             if (isset($response['paynet-order-id'], $response['merchant-order-id'])) {
                 $this->ensurePaymentsTable();
-                $this->db->query("INSERT INTO " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . (int)$response['paynet-order-id'] . "', merchant_order_id = '" . (int)$response['merchant-order-id'] . "'");
+                $form = (string)($response['redirect-url'] ?? '');
+                $this->db->query("INSERT INTO " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . (int)$response['paynet-order-id'] . "', merchant_order_id = '" . (int)$response['merchant-order-id'] . "'"
+                    . ", redirect_url = '" . $this->db->escape(strpos($form, 'https://') === 0 ? substr($form, 0, 1024) : '') . "', created = '" . time() . "'");
             }
 
             if (!empty($response['redirect-url']) && $this->config->get('payment_payneteasy_payment_method') == 'form') {
@@ -197,13 +266,6 @@ class Payneteasy extends Controller {
             } else {
                 throw new \Exception("Paynet Pay URL not available");
             }
-        } catch (\Exception $e) {
-            $this->logger->write($e->getMessage());
-            // The customer sees a neutral message: the details (gateway or network errors) go to the log only
-            $this->load->language('extension/payneteasy/payment/payneteasy');
-            $this->session->data['error'] = $this->language->get('text_fail');
-            $this->response->redirect($this->url->link('checkout/failure', '', true));
-        }
     }
 
     
@@ -219,6 +281,7 @@ class Payneteasy extends Controller {
         $order_id = 0;
         $is_owner = false;
         $has_slot = false;
+        $has_order_lock = false;
 
         try {
             $session_order_id = (int)($this->session->data['order_id'] ?? 0);
@@ -277,6 +340,15 @@ class Payneteasy extends Controller {
                 sleep(1);
                 $response = $this->getPaymentStatus((int)$order_id, $payneteasy, $action_url);
             }
+
+            // The customer return and the gateway notification come together: the order
+            // is read and changed by one request at a time
+            $order_lock = $this->db->escape($this->orderLockName((int)$order_id));
+            $locked = $this->db->query("SELECT GET_LOCK('" . $order_lock . "', 30) AS `locked`");
+            if ((int)($locked->row['locked'] ?? 0) !== 1) {
+                throw new \Exception('The order is being changed by another request');
+            }
+            $has_order_lock = true;
 
             // The gateway was asked for a while: check the order as it is now,
             // not as it was before the wait
@@ -350,12 +422,22 @@ class Payneteasy extends Controller {
                 $this->showNeutral((int)$order_id);
             }
         } finally {
+            if ($has_order_lock) {
+                $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($this->orderLockName((int)$order_id)) . "')");
+            }
             if ($has_slot) {
                 $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($this->callbackLockName((int)$order_id)) . "')");
             }
         }
     }
 
+
+    /**
+     * Name of the database lock under which the order is checked and changed
+     */
+    private function orderLockName(int $order_id): string {
+        return DB_DATABASE . '.' . DB_PREFIX . 'payneteasy_order_' . $order_id;
+    }
 
     /**
      * Name of the database lock of the order callback
@@ -533,7 +615,11 @@ class Payneteasy extends Controller {
      */
     private function getPaymentStatus(int $order_id, PaynetApi $payneteasy, string $action_url): array
     {
-        $attempts = $this->db->query("SELECT paynet_order_id FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id DESC LIMIT 5")->rows ?: [['paynet_order_id' => '']];
+        $attempts = $this->db->query("SELECT paynet_order_id FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id DESC LIMIT 5")->rows;
+        // Without a stored attempt there is nothing to ask the gateway about
+        if (!$attempts) {
+            return [];
+        }
 
         $latest = null;
         $processing = null;
@@ -548,8 +634,10 @@ class Payneteasy extends Controller {
 
             $response = $payneteasy->status($data, $this->config->get('payment_payneteasy_payment_method'), $this->config->get('payment_payneteasy_test_mode'), $action_url, $this->config->get('payment_payneteasy_endpoint_id'));
 
-            // The gateway answers for any transaction id: use only answers for this order
-            if (isset($response['merchant-order-id']) && trim((string)$response['merchant-order-id']) !== (string)$order_id) {
+            // The gateway answers for any transaction id: use only answers that name
+            // this order and this attempt
+            if (trim((string)($response['merchant-order-id'] ?? '')) !== (string)$order_id
+                || trim((string)($response['paynet-order-id'] ?? '')) !== (string)$row['paynet_order_id']) {
                 continue;
             }
 
@@ -571,9 +659,22 @@ class Payneteasy extends Controller {
 
     private function ensurePaymentsTable(): void
     {
+        static $checked = false;
+        if ($checked) {
+            return;
+        }
+        $checked = true;
+
         $column = $this->db->query("SHOW COLUMNS FROM `" . DB_PREFIX . "payneteasy_payments` LIKE 'paynet_order_id'");
         if ($column->num_rows && stripos($column->row['Type'], 'bigint') !== 0) {
             $this->db->query("ALTER TABLE `" . DB_PREFIX . "payneteasy_payments` MODIFY `paynet_order_id` bigint(20) unsigned NOT NULL");
+        }
+        // The payment form of an attempt and its start time: a repeated confirm opens it
+        if (!$this->db->query("SHOW COLUMNS FROM `" . DB_PREFIX . "payneteasy_payments` LIKE 'redirect_url'")->num_rows) {
+            $this->db->query("ALTER TABLE `" . DB_PREFIX . "payneteasy_payments` ADD `redirect_url` varchar(1024) DEFAULT NULL");
+        }
+        if (!$this->db->query("SHOW COLUMNS FROM `" . DB_PREFIX . "payneteasy_payments` LIKE 'created'")->num_rows) {
+            $this->db->query("ALTER TABLE `" . DB_PREFIX . "payneteasy_payments` ADD `created` int(10) unsigned DEFAULT NULL");
         }
     }
 

@@ -8,6 +8,8 @@ class Payneteasy extends \Opencart\System\Engine\Model
 			`id` int(11) NOT NULL AUTO_INCREMENT,
 			`paynet_order_id` bigint(20) unsigned NOT NULL,
 			`merchant_order_id` int(11) NOT NULL,
+			`redirect_url` varchar(1024) DEFAULT NULL,
+			`created` int(10) unsigned DEFAULT NULL,
 			PRIMARY KEY (`id`)
 			) ENGINE=MyISAM DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci
 		");
