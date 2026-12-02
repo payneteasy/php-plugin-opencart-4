@@ -134,7 +134,7 @@ class Payneteasy extends Controller {
         $this->ensurePaymentsTable();
         $result_page = $this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id;
 
-        $row = $this->db->query("SELECT redirect_url, created FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id DESC LIMIT 1")->row;
+        $row = $this->db->query("SELECT redirect_url, created, amount, currency FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id DESC LIMIT 1")->row;
         if (!$row) {
             return null;
         }
@@ -150,10 +150,21 @@ class Payneteasy extends Controller {
             return null;
         }
 
+        if ($this->config->get('payment_payneteasy_payment_method') != 'form') {
+            return $result_page;
+        }
+
+        // The old form only for the current order: after the order has changed it would
+        // charge the old amount, and that payment could not pay the order
         $form = (string)($row['redirect_url'] ?? '');
-        return ($this->config->get('payment_payneteasy_payment_method') == 'form' && strpos($form, 'https://') === 0)
-            ? $form
-            : $result_page;
+        $order_info = $this->model_checkout_order->getOrder($order_id);
+        if (strpos($form, 'https://') !== 0 || !$order_info
+            || (string)($row['amount'] ?? '') !== $this->saleAmount($order_info)
+            || strtoupper((string)($row['currency'] ?? '')) !== strtoupper((string)$this->config->get('config_currency'))) {
+            return null;
+        }
+
+        return $form;
     }
 
     /**
@@ -194,7 +205,7 @@ class Payneteasy extends Controller {
             $data = [
                 'client_orderid' => (string)$order_id,
                 'order_desc' => 'Order # ' . $order_id,
-                'amount' => $order_info['total'],
+                'amount' => $this->saleAmount($order_info),
                 'currency' => $this->config->get('config_currency')?:'',
                 'address1' => $order_info['payment_address_1']?:$order_info['shipping_address_1'],
                 'city' => $order_info['payment_city']?:$order_info['shipping_city'],
@@ -254,7 +265,8 @@ class Payneteasy extends Controller {
                 $this->ensurePaymentsTable();
                 $form = (string)($response['redirect-url'] ?? '');
                 $this->db->query("INSERT INTO " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . (int)$response['paynet-order-id'] . "', merchant_order_id = '" . (int)$response['merchant-order-id'] . "'"
-                    . ", redirect_url = '" . $this->db->escape(strpos($form, 'https://') === 0 ? substr($form, 0, 1024) : '') . "', created = '" . time() . "'");
+                    . ", redirect_url = '" . $this->db->escape(strpos($form, 'https://') === 0 ? substr($form, 0, 1024) : '') . "', created = '" . time() . "'"
+                    . ", amount = '" . $this->db->escape($data['amount']) . "', currency = '" . $this->db->escape(substr((string)$data['currency'], 0, 3)) . "'");
             }
 
             if (!empty($response['redirect-url']) && $this->config->get('payment_payneteasy_payment_method') == 'form') {
@@ -657,6 +669,13 @@ class Payneteasy extends Controller {
     }
 
 
+    /**
+     * The order total sent to the gateway, with two decimals (OpenCart keeps four)
+     */
+    private function saleAmount(array $order_info): string {
+        return number_format((float)$order_info['total'], 2, '.', '');
+    }
+
     private function ensurePaymentsTable(): void
     {
         static $checked = false;
@@ -675,6 +694,10 @@ class Payneteasy extends Controller {
         }
         if (!$this->db->query("SHOW COLUMNS FROM `" . DB_PREFIX . "payneteasy_payments` LIKE 'created'")->num_rows) {
             $this->db->query("ALTER TABLE `" . DB_PREFIX . "payneteasy_payments` ADD `created` int(10) unsigned DEFAULT NULL");
+        }
+        // The amount and currency of an attempt: its form is opened again only for them
+        if (!$this->db->query("SHOW COLUMNS FROM `" . DB_PREFIX . "payneteasy_payments` LIKE 'amount'")->num_rows) {
+            $this->db->query("ALTER TABLE `" . DB_PREFIX . "payneteasy_payments` ADD `amount` varchar(32) DEFAULT NULL, ADD `currency` char(3) DEFAULT NULL");
         }
     }
 
