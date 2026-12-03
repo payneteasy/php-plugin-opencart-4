@@ -7,9 +7,9 @@ namespace Composer\Autoload;
 class ComposerStaticInitcaf3173d44ada2237e71147ec5445757
 {
     public static $prefixLengthsPsr4 = array (
-        'V' => 
+        'P' => 
         array (
-            'Payneteasy\\' => 7,
+            'Payneteasy\\' => 11,
         ),
     );
 
@@ -21,7 +21,6 @@ class ComposerStaticInitcaf3173d44ada2237e71147ec5445757
     );
 
     public static $classMap = array (
-        'Composer\\InstalledVersions' => __DIR__ . '/..' . '/composer/InstalledVersions.php',
         'Payneteasy\\Classes\\Api' => __DIR__ . '/../..' . '/src/Classes/Api.php',
         'Payneteasy\\Classes\\PaynetApi' => __DIR__ . '/../..' . '/src/Classes/PaynetApi.php',
     );

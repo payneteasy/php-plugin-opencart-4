@@ -33,6 +33,7 @@
             <div class="col-sm-10">
               <input type="text" name="payment_payneteasy_live_url" value="{{ payment_payneteasy_live_url }}" id="input-live-url" class="form-control"/>
               <span>{{ text_live_url }}</span>
+              <div id="error-live-url" class="invalid-feedback"></div>
             </div>
           </div>
 
@@ -41,6 +42,7 @@
             <div class="col-sm-10">
               <input type="text" name="payment_payneteasy_sandbox_url" value="{{ payment_payneteasy_sandbox_url }}" id="input-sandbox-url" class="form-control"/>
               <span>{{ text_sandbox_url }}</span>
+              <div id="error-sandbox-url" class="invalid-feedback"></div>
             </div>
           </div>
 
@@ -67,8 +69,8 @@
           <div class="row mb-3 required">
             <label for="input-control-key" class="col-sm-2 col-form-label">{{ entry_control_key }}</label>
             <div class="col-sm-10">
-              <input type="text" name="payment_payneteasy_control_key" value="{{ payment_payneteasy_control_key }}" id="input-control-key" class="form-control"/>
-              <span>{{ text_control_key }}</span>
+              <input type="password" name="payment_payneteasy_control_key" value="" id="input-control-key" class="form-control" autocomplete="new-password"/>
+              <span>{{ text_control_key }}{% if payment_payneteasy_control_key_saved %} {{ text_control_key_saved }}{% endif %}</span>
               <div id="error-control-key" class="invalid-feedback"></div>
             </div>
           </div>
@@ -113,6 +115,7 @@
                 {% endfor %}
               </select>
               <span>{{ text_transaction_end_status }}</span>
+              <div id="error-transaction-end-status" class="invalid-feedback"></div>
             </div>
           </div>
           
@@ -143,18 +146,6 @@
                 {% endfor %}
               </select>
               <span>{{ text_payment_method }}</span>
-            </div>
-          </div>
-
-          <div class="row mb-3">
-            <label for="input-cancel-status" class="col-sm-2 col-form-label">{{ entry_cancel_status }}</label>
-            <div class="col-sm-10">
-              <select name="payment_payneteasy_cancel_status" id="input-cancel-status" class="form-control">
-                {% for order_status in order_statuses %}
-                  <option value="{{ order_status.order_status_id }}" {% if order_status.order_status_id == payment_payneteasy_cancel_status %} selected="selected" {% endif %}>{{ order_status.name }}</option>
-                {% endfor %}
-              </select>
-              <span>{{ text_cancel_status }}</span>
             </div>
           </div>
 
