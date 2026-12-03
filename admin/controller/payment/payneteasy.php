@@ -46,6 +46,20 @@ class PaynetEasy extends \Opencart\System\Engine\Controller {
 
 		$data['order_statuses'] = $this->model_localisation_order_status->getOrderStatuses();
 
+		// Defaults of a new installation: the payment form (card data is entered on the
+		// gateway page) and the first "complete" status of the shop for paid orders
+		if (empty($data['payment_payneteasy_payment_method'])) {
+			$data['payment_payneteasy_payment_method'] = 'form';
+		}
+		if (empty($data['payment_payneteasy_transaction_end_status'])) {
+			$complete = (array)$this->config->get('config_complete_status');
+			$data['payment_payneteasy_transaction_end_status'] = (int)reset($complete) ?: (int)$this->config->get('config_processing_status');
+		}
+
+		// The saved key is not shown: an empty field keeps it
+		$data['payment_payneteasy_control_key_saved'] = (string)$data['payment_payneteasy_control_key'] !== '';
+		$data['payment_payneteasy_control_key'] = '';
+
         $data['payment_methods'] = [
             [
                 'value' => 'direct',
@@ -143,15 +157,42 @@ class PaynetEasy extends \Opencart\System\Engine\Controller {
 			$json['error']['warning'] = $this->language->get('error_permission');
 		}
 
+		// An empty key field keeps the saved key
+		if (trim((string)($this->request->post['payment_payneteasy_control_key'] ?? '')) === '') {
+			$this->request->post['payment_payneteasy_control_key'] = (string)$this->config->get('payment_payneteasy_control_key');
+		}
+		// The setting is not used: it is not kept any more
+		unset($this->request->post['payment_payneteasy_cancel_status']);
+
 		$fields = [
       'endpoint_id',
-      'control_key'
+      'control_key',
+      'login'
     ];
     
 		foreach ($fields as $field) {
 			if (empty($this->request->post['payment_payneteasy_' . $field])) {
 				$json['error'][$field] = $this->language->get('error_' . $field);
 			}
+		}
+
+		// The gateway addresses: https only
+		foreach (['live_url', 'sandbox_url'] as $field) {
+			$url = trim((string)($this->request->post['payment_payneteasy_' . $field] ?? ''));
+			if ($url !== '' && stripos($url, 'https://') !== 0) {
+				$json['error'][$field] = $this->language->get('error_url');
+			}
+		}
+		$test_mode = !empty($this->request->post['payment_payneteasy_test_mode']);
+		if (trim((string)($this->request->post['payment_payneteasy_' . ($test_mode ? 'sandbox_url' : 'live_url')] ?? '')) === '') {
+			$json['error'][$test_mode ? 'sandbox_url' : 'live_url'] = $this->language->get('error_url');
+		}
+
+		// The status of a paid order must differ from the status of an order waiting for
+		// the payment, or an unpaid order would look paid
+		$end_status = (int)($this->request->post['payment_payneteasy_transaction_end_status'] ?? 0);
+		if ($end_status <= 0 || $end_status === (int)$this->config->get('config_order_status_id')) {
+			$json['error']['transaction_end_status'] = $this->language->get('error_transaction_end_status');
 		}
 
 		if (!$json) {

@@ -12,8 +12,9 @@ class Payneteasy extends \Opencart\System\Engine\Model
 			`created` int(10) unsigned DEFAULT NULL,
 			`amount` varchar(32) DEFAULT NULL,
 			`currency` char(3) DEFAULT NULL,
-			PRIMARY KEY (`id`)
-			) ENGINE=MyISAM DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci
+			PRIMARY KEY (`id`),
+			KEY `merchant_order_id` (`merchant_order_id`)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci
 		");
     }
 

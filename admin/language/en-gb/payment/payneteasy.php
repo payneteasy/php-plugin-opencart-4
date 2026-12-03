@@ -49,3 +49,6 @@ $_['button_save'] = 'Save';
 // Breadcrumbs
 $_['text_home'] = 'Home';
 $_['text_extension'] = 'Extensions';
+$_['text_control_key_saved'] = 'A key is saved: leave the field empty to keep it.';
+$_['error_url'] = 'Only an https address of the gateway; the address of the selected mode is required.';
+$_['error_transaction_end_status'] = 'Select a status that differs from the status of a new order (it is given to orders waiting for the payment).';
