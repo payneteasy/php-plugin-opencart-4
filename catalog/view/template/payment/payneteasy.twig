@@ -12,7 +12,7 @@
       </div>
     {% endif %}
 
-    <form action="{{ action }}" method="post">
+    <form action="{{ action }}" method="post" onsubmit="var b=document.getElementById('button-confirm'); if (b.dataset.sent) { return false; } b.dataset.sent = '1'; b.disabled = false; setTimeout(function () { b.disabled = true; }, 0);">
         {% if payment_method == 'direct' %}
             <fieldset>
                 <div class="row mb-3 required">
@@ -56,4 +56,14 @@
             <input type="submit" value="{{ button_confirm }}" id="button-confirm" class="btn btn-primary" />
         </div>
     </form>
+    <script>
+        // The button works again when the page is shown from the history (Back)
+        window.addEventListener('pageshow', function (event) {
+            var button = document.getElementById('button-confirm');
+            if (event.persisted && button) {
+                button.disabled = false;
+                delete button.dataset.sent;
+            }
+        });
+    </script>
 </div>
