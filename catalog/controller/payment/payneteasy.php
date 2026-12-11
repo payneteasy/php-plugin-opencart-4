@@ -4,14 +4,26 @@ namespace Opencart\Catalog\Controller\Extension\Payneteasy\Payment;
 require __DIR__ . '/vendor/autoload.php';
 
 use \Payneteasy\Classes\PaynetApi,
+    \Payneteasy\Classes\RequestNotSentException,
     \Opencart\System\Engine\Registry,
     \Opencart\System\Engine\Controller;
 
 class Payneteasy extends Controller {
     /**
+     * Name (already escaped) of the lock taken by acquireCallbackSlot()
+     */
+    private string $slot_lock = '';
+
+    /**
      * How long a started payment is opened again instead of a new sale
      */
     private const OPEN_ATTEMPT_SECONDS = 900;
+
+    /**
+     * Seconds a card sale without an answer (the mark with the gateway id 0) blocks a new sale
+     * of the order; after that the order can be paid again and the merchant gets a note.
+     */
+    private const MARKER_EXPIRY_SECONDS = 1800;
 
   
     private $logger;
@@ -101,12 +113,20 @@ class Payneteasy extends Controller {
                 throw new \Exception($this->language->get('error_order_not_found'));
             }
 
+            // An order that does not wait for payment any more (cancelled or processed by the
+            // merchant) gets no new sale: the customer would pay for an order that stays unpaid
+            if (!$this->isAwaitingPayment($order_info)) {
+                throw new \Exception($this->language->get('error_order_not_found'));
+            }
+
             // A double click or a repeated confirm must not start a second sale the
             // customer could pay as well: the order is locked while it is checked and sent
             $sale_lock = $this->db->escape($this->orderLockName((int)$order_id));
             $locked = $this->db->query("SELECT GET_LOCK('" . $sale_lock . "', 0) AS `locked`");
             if ((int)($locked->row['locked'] ?? 0) !== 1) {
-                $this->response->redirect($this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id);
+                // Another request of this order is sending the sale (a double click): the customer
+                // gets a waiting page that asks for the result in a few seconds, not a result
+                $this->showWaiting((int)$order_id);
                 return;
             }
             // The lock is released before the redirect: redirect() ends the script
@@ -116,12 +136,43 @@ class Payneteasy extends Controller {
                 $this->db->query("SELECT RELEASE_LOCK('" . $sale_lock . "')");
             }
             $this->response->redirect($target);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             $this->logger->write($e->getMessage());
             // The customer sees a neutral message: the details (gateway or network errors) go to the log only
             $this->load->language('extension/payneteasy/payment/payneteasy');
             $this->session->data['error'] = $this->language->get('text_fail');
             $this->response->redirect($this->url->link('checkout/failure', '', true));
+        }
+    }
+
+    /**
+     * Page that asks for the payment result again in a few seconds, for a customer whose
+     * order is being sent to the gateway by another request
+     */
+    private function showWaiting(int $order_id): void {
+        $this->load->language('extension/payneteasy/payment/payneteasy');
+
+        $text = $this->language->get('text_processing');
+        if ($text === 'text_processing') {
+            $text = 'The bank has not confirmed the payment yet. This page will refresh in a few seconds; please do not pay again.';
+        }
+
+        $url = htmlspecialchars(str_replace('&amp;', '&', $this->url->link('extension/payneteasy/payment/payneteasy.callback')) . '&orderId=' . $order_id, ENT_QUOTES, 'UTF-8');
+        $this->response->addHeader('Cache-Control: no-store');
+        $this->response->setOutput('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="5;url=' . $url . '"><title>' . htmlspecialchars($text, ENT_QUOTES, 'UTF-8') . '</title></head><body><p>'
+            . htmlspecialchars($text, ENT_QUOTES, 'UTF-8') . '</p></body></html>');
+    }
+
+    /**
+     * True if the order has a payment attempt (also a mark of a sale without an answer)
+     */
+    private function hasAttempt(int $order_id): bool {
+        try {
+            $this->ensurePaymentsTable();
+
+            return (bool)$this->db->query("SELECT id FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' LIMIT 1")->num_rows;
+        } catch (\Throwable $e) {
+            return false;
         }
     }
 
@@ -138,9 +189,17 @@ class Payneteasy extends Controller {
         if (!$row) {
             return null;
         }
-        // A card sale without an answer: it may have been made, no new sale for the order
+        // A card sale without an answer: it may have been made, no new sale for the order.
+        // After MARKER_EXPIRY_SECONDS the order can be paid again; the merchant is told once.
         if ((string)$row['paynet_order_id'] === '0') {
-            return $result_page;
+            if (time() - (int)($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
+                return $result_page;
+            }
+            $order_info = $this->model_checkout_order->getOrder($order_id);
+            if ($order_info) {
+                $this->addOrderNote($order_id, (int)$order_info['order_status_id'], 'PaynetEasy: the result of an earlier card payment attempt was not received within 30 minutes; the order can be paid again. Check the payment in the PaynetEasy merchant interface.');
+            }
+            return null;
         }
 
         $action_url = $this->config->get('payment_payneteasy_test_mode') == true
@@ -148,6 +207,11 @@ class Payneteasy extends Controller {
             : $this->config->get('payment_payneteasy_live_url');
         $status = trim((string)($this->getPaymentStatus($order_id, $this->getPaynetApi(), (string)$action_url)['status'] ?? ''));
         if ($status === 'approved') {
+            return $result_page;
+        }
+        // A status that is not known (the gateway answered about something else, or not at all)
+        // is not a decline: no new sale while the attempt is young
+        if ($status === '' && time() - (int)($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
             return $result_page;
         }
         if ($status !== 'processing' || time() - (int)($row['created'] ?? 0) > self::OPEN_ATTEMPT_SECONDS) {
@@ -245,6 +309,9 @@ class Payneteasy extends Controller {
             if ($this->config->get('payment_payneteasy_test_mode') == true)
                 $action_url = $this->config->get('payment_payneteasy_sandbox_url');
 
+            $marker_id = 0;
+            $response = [];
+
             if ($this->config->get('payment_payneteasy_payment_method') == 'form') {
                 $response = $payneteasy->saleForm(
                     $data,
@@ -254,6 +321,18 @@ class Payneteasy extends Controller {
                     $this->config->get('payment_payneteasy_endpoint_id')
                 );
             } elseif ($this->config->get('payment_payneteasy_payment_method') == 'direct') {
+                // The sale is marked before its request leaves: if the answer is lost, the order
+                // is not paid again, and a signed gateway notification can still bring the id
+                $this->ensurePaymentsTable();
+                $this->db->query("INSERT INTO " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = 0, merchant_order_id = '" . (int)$order_id . "', created = '" . time() . "'"
+                    . ", amount = '" . $this->db->escape($data['amount']) . "', currency = '" . $this->db->escape(substr((string)$data['currency'], 0, 3)) . "'");
+                $marker_id = (int)$this->db->getLastId();
+                if ($marker_id <= 0) {
+                    // No mark, no sale: the answer could not be tied to the order
+                    $this->db->query("DELETE FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . (int)$order_id . "' AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1");
+                    throw new \Exception('The mark of the sale was not stored');
+                }
+
                 try {
                     $response = $payneteasy->saleDirect(
                         $data,
@@ -262,14 +341,25 @@ class Payneteasy extends Controller {
                         $action_url,
                         $this->config->get('payment_payneteasy_endpoint_id')
                     );
-                } catch (\Exception $e) {
-                    // No answer to the card sale: the card may have been charged. The attempt is
-                    // kept without a gateway id, so no new sale is sent; a signed gateway
-                    // notification can still bring the id. The customer sees the result page.
-                    $this->ensurePaymentsTable();
-                    $this->db->query("INSERT INTO " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = 0, merchant_order_id = '" . (int)$order_id . "', created = '" . time() . "'"
-                        . ", amount = '" . $this->db->escape($data['amount']) . "', currency = '" . $this->db->escape(substr((string)$data['currency'], 0, 3)) . "'");
+                } catch (RequestNotSentException $e) {
+                    // The request never left: there is no payment, the order can be paid again
+                    try {
+                        $this->db->query("DELETE FROM " . DB_PREFIX . "payneteasy_payments WHERE id = '" . $marker_id . "' AND paynet_order_id = 0");
+                    } catch (\Throwable $delete_error) {
+                        // The mark expires by itself; the original error is the one to report
+                        $this->logger->write('confirm: the mark of the sale was not removed: ' . $delete_error->getMessage());
+                    }
+                    throw $e;
+                } catch (\Throwable $e) {
+                    // No answer to the card sale: the card may have been charged. The mark stays,
+                    // so no new sale is sent; a signed gateway notification can still bring the id.
+                    // The customer sees the result page; the merchant gets a note.
                     $this->logger->write('confirm: no answer to the card sale of order ' . (int)$order_id . ', the result is not known: ' . $e->getMessage());
+                    try {
+                        $this->addOrderNote((int)$order_id, (int)$order_info['order_status_id'] ?: (int)$this->config->get('config_order_status_id'), 'PaynetEasy: no answer to the card payment request. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order.');
+                    } catch (\Throwable $note_error) {
+                        // The mark is the record; the note is for the merchant
+                    }
                     return $this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id;
                 }
             }
@@ -277,12 +367,25 @@ class Payneteasy extends Controller {
             if($this->config->get('payment_payneteasy_logging')) $this->logger->write('confirm: ' . json_encode($this->logFields($response ?? [])));
 
             // Every attempt is kept: the customer may pay in an older tab
-            if (isset($response['paynet-order-id'], $response['merchant-order-id'])) {
+            $paynet_id = preg_replace('/\D+/', '', (string)($response['paynet-order-id'] ?? ''));
+            $has_id = $paynet_id !== '' && ltrim($paynet_id, '0') !== '' && ($marker_id || isset($response['merchant-order-id']));
+            if ($has_id) {
                 $this->ensurePaymentsTable();
                 $form = (string)($response['redirect-url'] ?? '');
-                $this->db->query("INSERT INTO " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . (int)$response['paynet-order-id'] . "', merchant_order_id = '" . (int)$response['merchant-order-id'] . "'"
-                    . ", redirect_url = '" . $this->db->escape(strpos($form, 'https://') === 0 ? substr($form, 0, 1024) : '') . "', created = '" . time() . "'"
-                    . ", amount = '" . $this->db->escape($data['amount']) . "', currency = '" . $this->db->escape(substr((string)$data['currency'], 0, 3)) . "'");
+                if ($marker_id) {
+                    // The mark of the sale gets its gateway id
+                    $this->db->query("UPDATE " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . $this->db->escape($paynet_id) . "'"
+                        . ", redirect_url = '" . $this->db->escape(strpos($form, 'https://') === 0 ? substr($form, 0, 1024) : '') . "', created = '" . time() . "'"
+                        . " WHERE id = '" . $marker_id . "' AND paynet_order_id = 0");
+                } else {
+                    $this->db->query("INSERT INTO " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . $this->db->escape($paynet_id) . "', merchant_order_id = '" . (int)$response['merchant-order-id'] . "'"
+                        . ", redirect_url = '" . $this->db->escape(strpos($form, 'https://') === 0 ? substr($form, 0, 1024) : '') . "', created = '" . time() . "'"
+                        . ", amount = '" . $this->db->escape($data['amount']) . "', currency = '" . $this->db->escape(substr((string)$data['currency'], 0, 3)) . "'");
+                }
+            } elseif ($marker_id && in_array(trim((string)($response['type'] ?? '')), ['validation-error', 'error'], true)) {
+                // The gateway answered with an error of its own and no payment: nothing was sold.
+                // Any other answer without a payment id keeps the mark: the sale may exist.
+                $this->db->query("DELETE FROM " . DB_PREFIX . "payneteasy_payments WHERE id = '" . $marker_id . "' AND paynet_order_id = 0");
             }
 
             if (!empty($response['redirect-url']) && $this->config->get('payment_payneteasy_payment_method') == 'form') {
@@ -352,8 +455,13 @@ class Payneteasy extends Controller {
 
             // Requests without the customer's session ask the gateway once,
             // and not more often than once in a few seconds per order
+            // A notification signed with the key of the shop is not limited: an outsider must not
+            // use up the slot of the order and push the notification of the gateway out
             if (!$is_owner) {
-                $has_slot = $this->acquireCallbackSlot((int)$order_id);
+                // A notification signed with the key of the shop has a slot of its own (by its
+                // signature): an outsider cannot use it up, and a replay of the same signed
+                // request is limited as any other
+                $has_slot = $this->acquireCallbackSlot((int)$order_id, $this->isSignedNotification((int)$order_id) ? 'sig_' . substr(preg_replace('/[^0-9a-f]/', '', strtolower((string)($this->request->get['control'] ?? $this->request->post['control'] ?? ''))), 0, 16) : '');
                 if (!$has_slot) {
                     $this->showNeutral((int)$order_id, true);
                     return;
@@ -367,7 +475,7 @@ class Payneteasy extends Controller {
 
             // The customer is waiting: if the bank has not answered yet and there is no
             // 3-D Secure page to show, ask again a few times before showing the result
-            for ($attempt = 0; $is_owner && $attempt < 5 && trim($response['status'] ?? '') === 'processing' && empty($response['html']); $attempt++) {
+            for ($attempt = 0; $is_owner && $attempt < 5 && trim((string)($response['status'] ?? '')) === 'processing' && empty($response['html']); $attempt++) {
                 sleep(1);
                 $response = $this->getPaymentStatus((int)$order_id, $payneteasy, $action_url);
             }
@@ -395,7 +503,7 @@ class Payneteasy extends Controller {
                     echo $response['html'];
             }
 
-            if (trim($response['status'] ?? '') == 'approved') {
+            if (trim((string)($response['status'] ?? '')) == 'approved') {
                 $end_status = (int)$this->config->get('payment_payneteasy_transaction_end_status');
 
                 // A second approved payment of the order (paid in two tabs): the merchant returns it
@@ -431,7 +539,7 @@ class Payneteasy extends Controller {
                         unset($this->session->data['order_id']);
                     }
                 }
-            } elseif (trim($response['status'] ?? '') == 'processing' || ($response['status'] ?? '') === 'unknown') {
+            } elseif (trim((string)($response['status'] ?? '')) == 'processing' || ($response['status'] ?? '') === 'unknown') {
                 // Payment in progress, or a card sale without an answer. Only the customer's
                 // own return places the order (pending status, stock, e-mails): a request
                 // without the session must not place unpaid orders.
@@ -449,7 +557,7 @@ class Payneteasy extends Controller {
                 // An order put to the pending status while the payment was processing
                 // (3-D Secure) goes back to "not placed", as a decline without 3-D Secure.
                 if ((int)$order_info['order_status_id'] === (int)$this->config->get('config_order_status_id')
-                    && in_array(trim($response['status'] ?? ''), ['declined', 'filtered', 'error'], true)) {
+                    && in_array(trim((string)($response['status'] ?? '')), ['declined', 'filtered', 'error'], true)) {
                     $this->model_checkout_order->addHistory($order_id, 0, 'PaynetEasy: payment declined');
                 }
                 $data['heading_title'] = $this->language->get('heading_title_fail');
@@ -463,9 +571,13 @@ class Payneteasy extends Controller {
             } else {
                 $this->showNeutral((int)$order_id);
             }
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             $this->log->write("Paynet Pay Error: " . $e->getMessage());
-            if ($is_owner) {
+            if ($is_owner && $this->hasAttempt((int)$order_id)) {
+                // The order has a payment attempt (a sale being sent, or a status that is not
+                // readable now): the customer is told to wait, not that the payment failed
+                $this->showWaiting((int)$order_id);
+            } elseif ($is_owner) {
                 $redirect = $this->url->link('checkout/failure');
             } else {
                 // The result is not recorded (no answer from the gateway, the order is busy):
@@ -479,7 +591,7 @@ class Payneteasy extends Controller {
                 $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($this->orderLockName((int)$order_id)) . "')");
             }
             if ($has_slot) {
-                $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($this->callbackLockName((int)$order_id)) . "')");
+                $this->db->query("SELECT RELEASE_LOCK('" . ($this->slot_lock !== '' ? $this->slot_lock : $this->db->escape($this->callbackLockName((int)$order_id))) . "')");
             }
         }
 
@@ -487,6 +599,22 @@ class Payneteasy extends Controller {
         if ($redirect !== '') {
             $this->response->redirect($redirect);
         }
+    }
+
+    /**
+     * True if the request is a gateway notification of this order signed with the key of the shop
+     */
+    private function isSignedNotification(int $order_id): bool {
+        $field = function (string $name): string {
+            $value = $this->request->get[$name] ?? $this->request->post[$name] ?? '';
+            return is_scalar($value) ? trim((string)$value) : '';
+        };
+        $paynet_order_id = $field('orderid');
+        $key = trim((string)$this->config->get('payment_payneteasy_control_key'));
+
+        return preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) === 1 && $key !== '' && $field('status') !== ''
+            && $field('client_orderid') === (string)$order_id
+            && hash_equals(sha1($field('status') . $paynet_order_id . $field('client_orderid') . $key), strtolower($field('control')));
     }
 
     /**
@@ -500,9 +628,7 @@ class Payneteasy extends Controller {
         };
         $paynet_order_id = $field('orderid');
         $key = trim((string)$this->config->get('payment_payneteasy_control_key'));
-        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) || $key === '' || $field('status') === ''
-            || $field('client_orderid') !== (string)$order_id
-            || !hash_equals(sha1($field('status') . $paynet_order_id . $field('client_orderid') . $key), strtolower($field('control')))) {
+        if (!$this->isSignedNotification($order_id)) {
             return;
         }
 
@@ -551,15 +677,16 @@ class Payneteasy extends Controller {
      * @param int $order_id Order id.
      * @return bool False, if the request must not ask the gateway now.
      */
-    private function acquireCallbackSlot(int $order_id): bool {
-        $name = $this->db->escape($this->callbackLockName($order_id));
+    private function acquireCallbackSlot(int $order_id, string $kind = ''): bool {
+        $name = $this->db->escape($this->callbackLockName($order_id) . ($kind !== '' ? '_' . $kind : ''));
+        $this->slot_lock = $name;
 
         $lock = $this->db->query("SELECT GET_LOCK('" . $name . "', 0) AS `locked`");
         if ((int)($lock->row['locked'] ?? 0) !== 1) {
             return false;
         }
 
-        $key = 'payneteasy.cb.' . $order_id;
+        $key = 'payneteasy.cb.' . $order_id . ($kind !== '' ? '.' . $kind : '');
         $last = $this->cache->get($key);
         if (is_scalar($last) && time() - (int)$last < 3) {
             $this->db->query("SELECT RELEASE_LOCK('" . $name . "')");
@@ -661,7 +788,7 @@ class Payneteasy extends Controller {
 
         // confirm() sends the order total in the default currency
         return strcasecmp($currency, (string)$this->config->get('config_currency')) === 0
-            && (int)round((float)$amount * 100) === (int)round((float)$order_info['total'] * 100);
+            && (int)round((float)$amount * 100) === (int)round((float)$this->saleAmount($order_info) * 100);
     }
 
     /**
@@ -711,7 +838,7 @@ class Payneteasy extends Controller {
      */
     private function getPaymentStatus(int $order_id, PaynetApi $payneteasy, string $action_url): array
     {
-        $attempts = $this->db->query("SELECT paynet_order_id FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id DESC LIMIT 5")->rows;
+        $attempts = $this->db->query("SELECT paynet_order_id, created FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id DESC LIMIT 5")->rows;
         // Without a stored attempt there is nothing to ask the gateway about
         if (!$attempts) {
             return [];
@@ -723,8 +850,9 @@ class Payneteasy extends Controller {
 
         foreach ($attempts as $row) {
             if ((string)$row['paynet_order_id'] === '0') {
-                // A card sale without an answer: there is no gateway id to ask about
-                if ($latest === null) {
+                // A card sale without an answer: there is no gateway id to ask about. After
+                // the expiry it is not "unknown" any more (a late approval is still adopted).
+                if ($latest === null && time() - (int)($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
                     $latest = ['status' => 'unknown'];
                 }
                 continue;
