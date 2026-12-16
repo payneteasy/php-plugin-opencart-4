@@ -14,6 +14,10 @@ class Payneteasy extends Controller {
      */
     private string $slot_lock = '';
 
+    // True once a payment may exist for this confirm (a status request of an existing attempt
+    // failed, or a card sale was sent): an error then is not "the payment could not be started"
+    private bool $result_may_exist = false;
+
     /**
      * How long a started payment is opened again instead of a new sale
      */
@@ -131,17 +135,35 @@ class Payneteasy extends Controller {
             }
             // The lock is released before the redirect: redirect() ends the script
             try {
-                $target = $this->getOpenAttempt((int)$order_id) ?? $this->startSale($order_id, $order_info);
+                try {
+                    $open = $this->getOpenAttempt((int)$order_id);
+                } catch (\Throwable $status_error) {
+                    // The state of the earlier attempt could not be read: it may be a payment
+                    $this->result_may_exist = true;
+                    throw $status_error;
+                }
+                $target = $open ?? $this->startSale($order_id, $order_info);
             } finally {
                 $this->db->query("SELECT RELEASE_LOCK('" . $sale_lock . "')");
             }
             $this->response->redirect($target);
         } catch (\Throwable $e) {
             $this->logger->write($e->getMessage());
+            // The order has a payment attempt whose state could not be read now, or the sale was
+            // sent and its record failed: the result may be a payment, the customer waits for it
+            // on the result page instead of being told that the payment failed
+            if (!empty($order_id) && $this->result_may_exist && $this->hasAttempt((int)$order_id)) {
+                $this->showWaiting((int)$order_id);
+                return;
+            }
             // The customer sees a neutral message: the details (gateway or network errors) go to the log only
             $this->load->language('extension/payneteasy/payment/payneteasy');
-            $this->session->data['error'] = $this->language->get('text_fail');
-            $this->response->redirect($this->url->link('checkout/failure', '', true));
+            $text = $this->language->get('text_not_started');
+            // The failure page of OpenCart does not show this text: the module shows its own page
+            $this->showSuccess([
+                'heading_title' => $this->language->get('heading_title_fail'),
+                'text_message' => $text !== 'text_not_started' ? $text : 'The payment could not be started. Please try again later or choose another payment method.',
+            ]);
         }
     }
 
@@ -293,7 +315,8 @@ class Payneteasy extends Controller {
                 'redirect_success_url'      => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id, // $this->url->link('checkout/success', 'language=' . $this->config->get('config_language'), true)
                 'redirect_fail_url'      => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id, // $this->url->link('checkout/failure', 'language=' . $this->config->get('config_language'), true)
                 'redirect_url' => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id,
-                'server_callback_url' => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id,
+                // The notification of the gateway is told apart from the customer return by this flag
+                'server_callback_url' => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id . '&callback=1',
             ];
 
             $data['control'] = $this->signPaymentRequest($data, $this->config->get('payment_payneteasy_endpoint_id'), $this->config->get('payment_payneteasy_control_key'));
@@ -333,6 +356,8 @@ class Payneteasy extends Controller {
                     throw new \Exception('The mark of the sale was not stored');
                 }
 
+                // From here on the card may be charged
+                $this->result_may_exist = true;
                 try {
                     $response = $payneteasy->saleDirect(
                         $data,
@@ -343,6 +368,7 @@ class Payneteasy extends Controller {
                     );
                 } catch (RequestNotSentException $e) {
                     // The request never left: there is no payment, the order can be paid again
+                    $this->result_may_exist = false;
                     try {
                         $this->db->query("DELETE FROM " . DB_PREFIX . "payneteasy_payments WHERE id = '" . $marker_id . "' AND paynet_order_id = 0");
                     } catch (\Throwable $delete_error) {
@@ -386,6 +412,9 @@ class Payneteasy extends Controller {
                 // The gateway answered with an error of its own and no payment: nothing was sold.
                 // Any other answer without a payment id keeps the mark: the sale may exist.
                 $this->db->query("DELETE FROM " . DB_PREFIX . "payneteasy_payments WHERE id = '" . $marker_id . "' AND paynet_order_id = 0");
+                // The customer is told that the payment could not be started, not to wait for it
+                $this->result_may_exist = false;
+                throw new \Exception('The gateway refused the card sale: ' . trim((string)($response['error-message'] ?? '')));
             }
 
             if (!empty($response['redirect-url']) && $this->config->get('payment_payneteasy_payment_method') == 'form') {
@@ -552,6 +581,13 @@ class Payneteasy extends Controller {
                 if ($is_owner) {
                     $this->response->addHeader('Refresh: 10; url=' . str_replace('&amp;', '&', $this->url->link('extension/payneteasy/payment/payneteasy.callback')) . '&orderId=' . (int)$order_id);
                 }
+            } elseif (!in_array(trim((string)($response['status'] ?? '')), ['declined', 'filtered', 'error'], true)) {
+                // No usable status (the gateway answered about something else, or an old mark of a
+                // card sale without an answer) or an approved refund: not a decline. The customer
+                // is not told the payment was declined; the order is not changed.
+                $unknown = trim((string)($response['status'] ?? '')) !== 'reversed';
+                $data['heading_title'] = $this->language->get($unknown ? 'heading_title_processing' : 'heading_title_neutral');
+                $data['text_message'] = $this->language->get($unknown ? 'text_unknown' : 'text_neutral');
             } else {
                 // Declined or error: the order stays editable, the customer can try again.
                 // An order put to the pending status while the payment was processing
@@ -569,6 +605,15 @@ class Payneteasy extends Controller {
             } elseif ($is_owner) {
                 $this->showSuccess($data);
             } else {
+                // The gateway stops sending a notification only after HTTP 200: a signed one
+                // whose payment has no final status here yet is answered so that it comes again
+                $flag = $this->request->get['callback'] ?? '';
+                if (is_scalar($flag) && (string)$flag === '1'
+                    && in_array(trim((string)($response['status'] ?? '')), ['processing', 'unknown', ''], true)
+                    && $this->isSignedNotification((int)$order_id)) {
+                    $this->response->addHeader(($this->request->server['SERVER_PROTOCOL'] ?? 'HTTP/1.1') . ' 503 Service Unavailable');
+                    $this->response->addHeader('Retry-After: 60');
+                }
                 $this->showNeutral((int)$order_id);
             }
         } catch (\Throwable $e) {
@@ -875,6 +920,13 @@ class Payneteasy extends Controller {
             }
 
             $status = trim((string)($response['status'] ?? ''));
+            // Without a request serial number the gateway answers with the last operation of the
+            // payment: an approved refund is not an approved sale
+            $type = strtolower(trim((string)($response['transaction-type'] ?? '')));
+            if ($status === 'approved' && $type !== '' && $type !== 'sale') {
+                $status = 'reversed';
+                $response['status'] = 'reversed';
+            }
             if ($status === 'approved') {
                 $approved_ids[] = (string)$row['paynet_order_id'];
                 if ($approved === null) {
