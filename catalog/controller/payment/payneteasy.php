@@ -135,6 +135,9 @@ class Payneteasy extends Controller {
             }
             // The lock is released before the redirect: redirect() ends the script
             try {
+                // A card sale without an answer: the gateway is asked for it by the order number
+                $this->resolveLostSale((int)$order_id, $order_info);
+
                 try {
                     $open = $this->getOpenAttempt((int)$order_id);
                 } catch (\Throwable $status_error) {
@@ -214,7 +217,7 @@ class Payneteasy extends Controller {
         // A card sale without an answer: it may have been made, no new sale for the order.
         // After MARKER_EXPIRY_SECONDS the order can be paid again; the merchant is told once.
         if ((string)$row['paynet_order_id'] === '0') {
-            if (time() - (int)($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
+            if (time() - self::markTime($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
                 return $result_page;
             }
             $order_info = $this->model_checkout_order->getOrder($order_id);
@@ -233,10 +236,13 @@ class Payneteasy extends Controller {
         }
         // A status that is not known (the gateway answered about something else, or not at all)
         // is not a decline: no new sale while the attempt is young
-        if ($status === '' && time() - (int)($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
+        if ($status === '' && time() - self::markTime($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
             return $result_page;
         }
-        if ($status !== 'processing' || time() - (int)($row['created'] ?? 0) > self::OPEN_ATTEMPT_SECONDS) {
+        // A card sale in progress (also one found by the order number after its answer was lost)
+        // stops a new sale as long as a mark would; an unpaid payment form for a shorter time
+        $open_for = $this->config->get('payment_payneteasy_payment_method') != 'form' ? self::MARKER_EXPIRY_SECONDS : self::OPEN_ATTEMPT_SECONDS;
+        if ($status !== 'processing' || time() - self::markTime($row['created'] ?? 0) > $open_for) {
             return null;
         }
 
@@ -497,8 +503,20 @@ class Payneteasy extends Controller {
                 }
             }
 
-            // A signed notification may bring the gateway id of a card sale whose answer was lost
-            $this->adoptCallbackAttempt((int)$order_id, $payneteasy, (string)$action_url);
+            // A signed notification may bring the gateway id of a card sale whose answer was lost;
+            // for the customer the gateway is asked for such a sale by the order number
+            if ($this->isSignedNotification((int)$order_id)) {
+                $this->adoptCallbackAttempt((int)$order_id, $payneteasy, (string)$action_url);
+            } elseif ($is_owner) {
+                $lost_lock = $this->db->escape($this->orderLockName((int)$order_id));
+                if ((int)($this->db->query("SELECT GET_LOCK('" . $lost_lock . "', 30) AS `locked`")->row['locked'] ?? 0) === 1) {
+                    try {
+                        $this->resolveLostSale((int)$order_id, $order_info);
+                    } finally {
+                        $this->db->query("SELECT RELEASE_LOCK('" . $lost_lock . "')");
+                    }
+                }
+            }
 
             $response = $this->getPaymentStatus((int)$order_id, $payneteasy, $action_url);
 
@@ -663,6 +681,120 @@ class Payneteasy extends Controller {
     }
 
     /**
+     * A card sale of the order without an answer (a mark without a gateway id): the gateway is
+     * asked for the sale by the order number (a status request without the gateway id). Called
+     * under the lock of the order, for the customer; a signed gateway notification brings the id
+     * of its sale itself.
+     * - A sale of this order that the order does not know yet, of the order amount and currency,
+     *   a sale operation created around the time of the mark, gets the mark; its result is applied
+     *   as usual.
+     * - When the gateway has no other sale of the order and the mark is at least 30 minutes old,
+     *   the marks are removed: the order may be paid again.
+     * - Any other answer (several sales with this number, no answer) changes nothing: the mark
+     *   expires after MARKER_EXPIRY_SECONDS as before.
+     * The merchant gets a note in the order history.
+     */
+    private function resolveLostSale(int $order_id, array $order_info): void {
+        // The note is written with the status the order has now (OpenCart writes the status with it)
+        $note = function (string $text) use ($order_id): void {
+            $current = $this->model_checkout_order->getOrder($order_id);
+            if ($current) {
+                $this->addOrderNote($order_id, (int)$current['order_status_id'], $text);
+            }
+        };
+        try {
+            $this->ensurePaymentsTable();
+            $mark = $this->db->query("SELECT id, created FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1")->row;
+            if (!$mark) {
+                return;
+            }
+
+            // A mark of an earlier version has no time (0). At its first lookup it gets the time of
+            // that lookup, stored minus 10^9 seconds so that it stays known as an old mark: the time
+            // of its lost request is not known, so no sale is attached to it, and the 30 minutes run
+            // from the first lookup. A real time is always above 10^9 (2001).
+            $since = (int)$mark['created'];
+            $legacy = $since < 1000000000;
+            if ($since <= 0) {
+                $since = time();
+                $this->db->query("UPDATE " . DB_PREFIX . "payneteasy_payments SET created = '" . ($since - 1000000000) . "' WHERE id = '" . (int)$mark['id'] . "'");
+            } elseif ($legacy) {
+                $since += 1000000000;
+            }
+
+            $login = (string)$this->config->get('payment_payneteasy_login');
+            $data = ['login' => $login, 'client_orderid' => (string)$order_id];
+            $data['control'] = $this->signString($login . $order_id, $this->config->get('payment_payneteasy_control_key'));
+            $action_url = $this->config->get('payment_payneteasy_test_mode') == true
+                ? $this->config->get('payment_payneteasy_sandbox_url')
+                : $this->config->get('payment_payneteasy_live_url');
+            try {
+                $response = $this->getPaynetApi()->status($data, $this->config->get('payment_payneteasy_payment_method'), $this->config->get('payment_payneteasy_test_mode'), (string)$action_url, $this->config->get('payment_payneteasy_endpoint_id'));
+            } catch (\Throwable $e) {
+                $this->logger->write('PaynetEasy: the sale of order ' . $order_id . ' was not looked up (' . get_class($e) . ')');
+                return;
+            }
+
+            $field = function (string $name) use ($response): string {
+                return isset($response[$name]) && is_scalar($response[$name]) ? trim((string)$response[$name]) : '';
+            };
+            if ($field('merchant-order-id') !== (string)$order_id) {
+                return;
+            }
+
+            $paynet_id = $field('paynet-order-id');
+            $known = preg_match('/^[1-9][0-9]{0,18}$/', $paynet_id)
+                && $this->db->query("SELECT id FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' AND paynet_order_id = '" . $this->db->escape($paynet_id) . "' LIMIT 1")->num_rows;
+
+            if (preg_match('/^[1-9][0-9]{0,18}$/', $paynet_id) && !$known) {
+                // The same order number may belong to another shop on the endpoint or to an old
+                // database: only the sale of the amount and currency of this order, created around
+                // the time of its mark, is taken (the gateway gives the time with its zone)
+                $created = strtotime($field('transaction-date'));
+                if ($legacy || strtolower($field('transaction-type')) !== 'sale' || !$this->isPaidInFull($order_info, (array)$response)
+                    || !$created || $created < $since - 600 || $created > $since + 3600) {
+                    $note('PaynetEasy: the payment ' . $paynet_id . ' with the number of this order was found in the gateway, but it is not the sale of the request of this order (operation, amount, currency or time). It was not attached: check the payments in the PaynetEasy merchant interface.');
+                    return;
+                }
+
+                $this->db->query("UPDATE " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . $this->db->escape($paynet_id) . "' WHERE id = '" . (int)$mark['id'] . "' AND paynet_order_id = 0");
+                if ($this->db->countAffected() > 0) {
+                    $note('PaynetEasy: the card payment ' . $paynet_id . ' of this order, whose request got no answer, was found in the gateway and attached to the order.');
+                }
+                return;
+            }
+
+            // The only sale of this number is an attempt the order knows (several sales are
+            // answered without an id), or the gateway has no sale of the order
+            $none = $known || ($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND');
+            if (!$none) {
+                $this->logger->write('PaynetEasy: the sale of order ' . $order_id . ' was not found by its number: '
+                    . preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr($field('status') . ' ' . $field('error-message'), 0, 120)));
+                return;
+            }
+            if (time() - $since < 1800) {
+                return;
+            }
+
+            // The checked mark and older ones: a mark written meanwhile stays
+            $this->db->query("DELETE FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' AND paynet_order_id = 0 AND id <= '" . (int)$mark['id'] . "'");
+            $note('PaynetEasy: the card payment request of this order got no answer, and the gateway has no payment of it. The order can be paid again.');
+        } catch (\Throwable $e) {
+            $this->logger->write('PaynetEasy: the lookup of the sale of order ' . $order_id . ' failed (' . get_class($e) . ')');
+        }
+    }
+
+    /**
+     * The time of a mark or an attempt: a value below 10^9 is an old mark whose first lookup time
+     * was stored minus 10^9 seconds (see resolveLostSale)
+     */
+    private static function markTime($created): int {
+        $created = (int)$created;
+
+        return $created > 0 && $created < 1000000000 ? $created + 1000000000 : $created;
+    }
+
+    /**
      * Takes the gateway id from a signed gateway notification for a card sale of the
      * order whose answer was lost, after a status request confirms it belongs to the order.
      */
@@ -689,7 +821,8 @@ class Payneteasy extends Controller {
         $response = $payneteasy->status($data, $this->config->get('payment_payneteasy_payment_method'), $this->config->get('payment_payneteasy_test_mode'), $action_url, $this->config->get('payment_payneteasy_endpoint_id'));
         if (trim((string)($response['merchant-order-id'] ?? '')) === (string)$order_id
             && trim((string)($response['paynet-order-id'] ?? '')) === $paynet_order_id) {
-            $this->db->query("UPDATE " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . $this->db->escape($paynet_order_id) . "' WHERE id = '" . (int)$marker['id'] . "'");
+            // Only a mark still without an id: a sale found by the order number meanwhile keeps its id
+            $this->db->query("UPDATE " . DB_PREFIX . "payneteasy_payments SET paynet_order_id = '" . $this->db->escape($paynet_order_id) . "' WHERE id = '" . (int)$marker['id'] . "' AND paynet_order_id = 0");
         }
     }
 
@@ -897,7 +1030,7 @@ class Payneteasy extends Controller {
             if ((string)$row['paynet_order_id'] === '0') {
                 // A card sale without an answer: there is no gateway id to ask about. After
                 // the expiry it is not "unknown" any more (a late approval is still adopted).
-                if ($latest === null && time() - (int)($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
+                if ($latest === null && time() - self::markTime($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
                     $latest = ['status' => 'unknown'];
                 }
                 continue;
