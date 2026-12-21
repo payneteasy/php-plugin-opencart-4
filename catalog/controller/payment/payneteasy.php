@@ -230,9 +230,23 @@ class Payneteasy extends Controller {
         $action_url = $this->config->get('payment_payneteasy_test_mode') == true
             ? $this->config->get('payment_payneteasy_sandbox_url')
             : $this->config->get('payment_payneteasy_live_url');
-        $status = trim((string)($this->getPaymentStatus($order_id, $this->getPaynetApi(), (string)$action_url)['status'] ?? ''));
+        $payment_status = $this->getPaymentStatus($order_id, $this->getPaynetApi(), (string)$action_url);
+        $status = trim((string)($payment_status['status'] ?? ''));
         if ($status === 'approved') {
             return $result_page;
+        }
+        // The gateway did not tell the status of the newest attempt: its result is not known, an older decline
+        // does not decide. No new sale for MARKER_EXPIRY_SECONDS, as for a card sale without an answer; then
+        // the order can be paid again and the merchant is told.
+        if (!empty($payment_status['_unreadable'])) {
+            if (time() - self::markTime($row['created'] ?? 0) <= self::MARKER_EXPIRY_SECONDS) {
+                return $result_page;
+            }
+            $order_info = $this->model_checkout_order->getOrder($order_id);
+            if ($order_info) {
+                $this->addOrderNote($order_id, (int)$order_info['order_status_id'], 'PaynetEasy: the gateway did not report the status of the payment ' . (string)($row['paynet_order_id'] ?? '') . '; the order can be paid again. Check the payment in the PaynetEasy merchant interface.');
+            }
+            return null;
         }
         // A status that is not known (the gateway answered about something else, or not at all)
         // is not a decline: no new sale while the attempt is young
@@ -586,7 +600,8 @@ class Payneteasy extends Controller {
                         unset($this->session->data['order_id']);
                     }
                 }
-            } elseif (trim((string)($response['status'] ?? '')) == 'processing' || ($response['status'] ?? '') === 'unknown') {
+            } elseif (trim((string)($response['status'] ?? '')) == 'processing'
+                || (($response['status'] ?? '') === 'unknown' && empty($response['_unreadable']))) {
                 // Payment in progress, or a card sale without an answer. Only the customer's
                 // own return places the order (pending status, stock, e-mails): a request
                 // without the session must not place unpaid orders.
@@ -1049,6 +1064,11 @@ class Payneteasy extends Controller {
             // this order and this attempt
             if (trim((string)($response['merchant-order-id'] ?? '')) !== (string)$order_id
                 || trim((string)($response['paynet-order-id'] ?? '')) !== (string)$row['paynet_order_id']) {
+                // An answer that does not tell the status of this attempt: its result is not known. An older
+                // attempt does not decide for it (its decline would allow a new sale)
+                if ($latest === null) {
+                    $latest = ['status' => 'unknown', '_unreadable' => true];
+                }
                 continue;
             }
 
