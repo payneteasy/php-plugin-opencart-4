@@ -13,7 +13,10 @@
     {% endif %}
 
     <form action="{{ action }}" method="post" onsubmit="var b=document.getElementById('button-confirm'); if (b.dataset.sent) { return false; } b.dataset.sent = '1'; b.disabled = false; setTimeout(function () { b.disabled = true; }, 0);">
-        {% if payment_method == 'direct' %}
+        {% if payment_method == 'direct' and not secure %}
+            {# Card data is not asked for over an unencrypted connection #}
+            <div class="alert alert-warning">{{ text_secure_required }}</div>
+        {% elseif payment_method == 'direct' %}
             <fieldset>
                 <div class="row mb-3 required">
                     <label for="input-card-number" class="col-sm-2 col-form-label">{{ card_number }} </label>
@@ -52,9 +55,11 @@
                 </div>
             </fieldset>
         {% endif %}
+        {% if payment_method != 'direct' or secure %}
         <div class="buttons">
             <input type="submit" value="{{ button_confirm }}" id="button-confirm" class="btn btn-primary" />
         </div>
+        {% endif %}
     </form>
     <script>
         // The button works again when the page is shown from the history (Back)
