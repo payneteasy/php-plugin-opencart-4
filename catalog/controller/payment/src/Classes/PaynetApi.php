@@ -19,6 +19,7 @@ class PaynetApi extends Api
     protected $endpoint = '';
     protected $integration_method = ''; // direct & form
     protected $type = ''; // live & sandbox
+    protected $timeout = 0; // seconds for one request, 0: the default limits
 
     public function __construct($login, $password, $endpoint, $integration_method, $type) {
         $this->login = $login;
@@ -26,6 +27,14 @@ class PaynetApi extends Api
         $this->endpoint = $endpoint;
         $this->integration_method = $integration_method;
         $this->type = $type;
+    }
+
+    /**
+     * Limits the time of the next requests (seconds, at most the default limits); 0 restores the defaults
+     */
+    public function setTimeout($seconds)
+    {
+        $this->timeout = max(0, (int)$seconds);
     }
 
     public function saleDirect($data, $integration_method, $type, $action_url, $endpoint)
@@ -58,15 +67,15 @@ class PaynetApi extends Api
 
         curl_setopt_array($curl, array
         (
-            CURLOPT_HEADER         => 0,
+            CURLOPT_HEADER         => false,
             CURLOPT_USERAGENT      => 'Payneteasy-Client/1.0',
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_PROTOCOLS      => CURLPROTO_HTTPS,
-            CURLOPT_CONNECTTIMEOUT => 10,
-            CURLOPT_TIMEOUT        => 60,
-            CURLOPT_POST           => 1,
-            CURLOPT_RETURNTRANSFER => 1
+            CURLOPT_CONNECTTIMEOUT => (int)$this->timeout > 0 ? min(10, (int)$this->timeout) : 10,
+            CURLOPT_TIMEOUT        => (int)$this->timeout > 0 ? min(60, (int)$this->timeout) : 60,
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true
         ));
 
         curl_setopt($curl, CURLOPT_POSTFIELDS, http_build_query($data));

@@ -15,6 +15,7 @@ $_['heading_title_processing'] = 'Your payment is being processed.';
 $_['text_processing']       = 'The bank has not confirmed the payment yet. This page will refresh in a few seconds; please do not pay again.';
 $_['text_unknown']          = 'The result of the payment is not known yet. Please do not pay again: the store will check the payment and contact you.';
 $_['text_neutral']          = 'Thank you. The payment result will be shown in your order history and sent to you by e-mail.';
+$_['text_secure_required'] = 'A card payment needs a secure connection (https). Please contact the store or choose another payment method.';
 $_['card_number'] = 'Card number';
 $_['printed_name'] = 'Printed name';
 $_['expire_month'] = 'Expiry month';
