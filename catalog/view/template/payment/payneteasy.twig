@@ -13,6 +13,8 @@
     {% endif %}
 
     <form action="{{ action }}" method="post" onsubmit="var b=document.getElementById('button-confirm'); if (b.dataset.sent) { return false; } b.dataset.sent = '1'; b.disabled = false; setTimeout(function () { b.disabled = true; }, 0);">
+        {# The confirm accepts only a POST with this token of the session #}
+        <input type="hidden" name="payneteasy_token" value="{{ payneteasy_token }}" />
         {% if payment_method == 'direct' and not secure %}
             {# Card data is not asked for over an unencrypted connection #}
             <div class="alert alert-warning">{{ text_secure_required }}</div>

@@ -14,6 +14,11 @@ class Payneteasy extends Controller {
      */
     private string $slot_lock = '';
 
+    /**
+     * Cache key of the slot taken by acquireCallbackSlot()
+     */
+    private string $slot_key = '';
+
     // True once a payment may exist for this confirm (a status request of an existing attempt
     // failed, or a card sale was sent): an error then is not "the payment could not be started"
     private bool $result_may_exist = false;
@@ -104,6 +109,9 @@ class Payneteasy extends Controller {
         $data['desc'] = $this->config->get('payment_payneteasy_desc');
         $data['sandbox'] = $this->config->get('payment_payneteasy_test_mode');
         $data['payment_method'] = $this->config->get('payment_payneteasy_payment_method');
+        // The confirm accepts only a POST with this token of the session (a page of another site
+        // cannot start a payment in the customer's name)
+        $data['payneteasy_token'] = $this->formToken();
         // Card fields only on a secure connection and only when they are posted to an https address:
         // the card data must not travel unencrypted
         $data['secure'] = stripos(html_entity_decode((string)$data['action'], ENT_QUOTES, 'UTF-8'), 'https://') === 0
@@ -126,6 +134,12 @@ class Payneteasy extends Controller {
      */
     public function confirm(): void {
         try {
+            // Only the form of the shop starts a payment: a POST with the token of the session.
+            // A GET or a wrong token starts no sale; the customer gets the "could not start" text.
+            if (!$this->isFormTokenValid()) {
+                throw new \Exception('confirm: the request is not a POST with the form token of the session, no payment was started');
+            }
+
             $order_id = $this->session->data['order_id'] ?? null;
             if (!$order_id) {
                 throw new \Exception($this->language->get('error_no_order_id'));
@@ -180,7 +194,7 @@ class Payneteasy extends Controller {
 
                 try {
                     $open = $unmatched
-                        ? $this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . (int)$order_id
+                        ? $this->resultUrl((int)$order_id)
                         : $this->getOpenAttempt((int)$order_id);
                 } catch (\Throwable $status_error) {
                     // The state of the earlier attempt could not be read: it may be a payment
@@ -224,7 +238,7 @@ class Payneteasy extends Controller {
             $text = 'The bank has not confirmed the payment yet. This page will refresh in a few seconds; please do not pay again.';
         }
 
-        $url = htmlspecialchars(str_replace('&amp;', '&', $this->url->link('extension/payneteasy/payment/payneteasy.callback')) . '&orderId=' . $order_id . ($round > 0 ? '&wait=' . $round : ''), ENT_QUOTES, 'UTF-8');
+        $url = htmlspecialchars(str_replace('&amp;', '&', $this->resultUrl($order_id, $round > 0 ? '&wait=' . $round : '')), ENT_QUOTES, 'UTF-8');
         $this->response->addHeader('Cache-Control: no-store');
         $this->response->setOutput('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="5;url=' . $url . '"><title>' . htmlspecialchars($text, ENT_QUOTES, 'UTF-8') . '</title></head><body><p>'
             . htmlspecialchars($text, ENT_QUOTES, 'UTF-8') . '</p></body></html>');
@@ -341,7 +355,7 @@ class Payneteasy extends Controller {
      */
     private function getOpenAttempt(int $order_id): ?string {
         $this->ensurePaymentsTable();
-        $result_page = $this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id;
+        $result_page = $this->resultUrl($order_id);
 
         $row = $this->db->query("SELECT paynet_order_id, redirect_url, created, amount, currency FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id DESC LIMIT 1")->row;
         if (!$row) {
@@ -458,10 +472,13 @@ class Payneteasy extends Controller {
                 'expire_year' => $card_data['expire_year'],
                 'first_name' => $order_info['firstname']?:$order_info['shipping_firstname'],
                 'last_name'  => $order_info['lastname']?:$order_info['shipping_lastname'],
-                'redirect_success_url'      => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id, // $this->url->link('checkout/success', 'language=' . $this->config->get('config_language'), true)
-                'redirect_fail_url'      => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id, // $this->url->link('checkout/failure', 'language=' . $this->config->get('config_language'), true)
-                'redirect_url' => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id,
-                // The notification of the gateway is told apart from the customer return by this flag
+                // The customer returns with the return token of the order (rt): the result is shown
+                // only to the holder of the token or of the session of the order
+                'redirect_success_url'      => $this->resultUrl((int)$order_id),
+                'redirect_fail_url'      => $this->resultUrl((int)$order_id),
+                'redirect_url' => $this->resultUrl((int)$order_id),
+                // The notification of the gateway is told apart from the customer return by this flag.
+                // It has no return token: it is accepted only with a valid signature
                 'server_callback_url' => $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id . '&callback=1',
             ];
 
@@ -532,7 +549,7 @@ class Payneteasy extends Controller {
                     } catch (\Throwable $note_error) {
                         // The mark is the record; the note is for the merchant
                     }
-                    return $this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id;
+                    return $this->resultUrl((int)$order_id);
                 }
             }
             
@@ -566,7 +583,7 @@ class Payneteasy extends Controller {
             if (!empty($response['redirect-url']) && $this->config->get('payment_payneteasy_payment_method') == 'form') {
                 return (string)$response['redirect-url'];
             } elseif ($this->config->get('payment_payneteasy_payment_method') == 'direct') {
-                return $this->url->link('extension/payneteasy/payment/payneteasy.callback'). '&orderId=' . $order_id;
+                return $this->resultUrl((int)$order_id);
             }
 
             throw new \Exception("Paynet Pay URL not available");
@@ -584,6 +601,8 @@ class Payneteasy extends Controller {
     public function callback(): void {
         $order_id = 0;
         $is_owner = false;
+        $is_signed = false;
+        $is_callback = false;
         $has_slot = false;
         $has_order_lock = false;
         $redirect = '';
@@ -602,22 +621,28 @@ class Payneteasy extends Controller {
             // A gateway notification (callback=1) without a valid signature of the shop is not
             // the gateway: 400 before any lookup. A customer return has no callback=1.
             $callback_flag = $this->request->get['callback'] ?? '';
-            if (is_scalar($callback_flag) && (string)$callback_flag === '1' && ($order_id <= 0 || !$this->isSignedNotification((int)$order_id))) {
+            $is_callback = is_scalar($callback_flag) && (string)$callback_flag === '1';
+            if ($is_callback && ($order_id <= 0 || !$this->isSignedNotification((int)$order_id))) {
                 $this->response->addHeader(($this->request->server['SERVER_PROTOCOL'] ?? 'HTTP/1.1') . ' 400 Bad Request');
                 $this->response->addHeader('Cache-Control: no-store');
                 $this->response->setOutput('Bad Request');
                 return;
             }
 
-            if ($order_id <= 0) {
-                $order_id = 0;
-                throw new \Exception($this->language->get('error_no_order_id_in_session'));
+            // The kind of the request is found before the order is read (rule 1 of 23.12):
+            // - signed by the gateway with the key of the shop: processed;
+            // - the customer of the order: the return token of the order in the address, or the
+            //   session holds this order (orders started before the token). The payment result is
+            //   shown only to the customer;
+            // - anyone else: the same answer for any order number (the home page), without a lock,
+            //   a gateway request or a database write.
+            $is_signed = $order_id > 0 && $this->isSignedNotification((int)$order_id);
+            $is_owner = !$is_callback && $order_id > 0
+                && ($session_order_id === $order_id || $this->isReturnTokenValid((int)$order_id));
+            if (!$is_signed && !$is_owner) {
+                $this->answerOutsider(max(0, (int)$order_id));
+                return;
             }
-
-            // The payment result is shown only to the customer whose session holds this
-            // order. Any other request (gateway notification, a return without the session
-            // cookie, a copied link) updates the order and gets a neutral page.
-            $is_owner = $session_order_id === $order_id;
 
             $this->load->model('checkout/order');
             $this->load->language('extension/payneteasy/payment/payneteasy');
@@ -641,19 +666,34 @@ class Payneteasy extends Controller {
 
             $payneteasy = $this->getPaynetApi();
 
-            // Requests without the customer's session ask the gateway once,
-            // and not more often than once in a few seconds per order
-            // A notification signed with the key of the shop is not limited: an outsider must not
-            // use up the slot of the order and push the notification of the gateway out
-            if (!$is_owner) {
-                // A notification signed with the key of the shop has a slot of its own (by its
-                // signature): an outsider cannot use it up, and a replay of the same signed
-                // request is limited as any other
-                $has_slot = $this->acquireCallbackSlot((int)$order_id, $this->isSignedNotification((int)$order_id) ? 'sig_' . substr(preg_replace('/[^0-9a-f]/', '', strtolower((string)($this->request->get['control'] ?? $this->request->post['control'] ?? ''))), 0, 16) : '');
-                if (!$has_slot) {
-                    $this->showNeutral((int)$order_id, true);
-                    return;
+            // Gateway requests per order (rule 3 of 23.12):
+            // - a signed request has a slot of its own, by its signature: the same signed request at
+            //   most once in 3 seconds (a repeat gets 503 with Retry-After), and nobody else can use
+            //   it up;
+            // - the customer's requests ask the gateway at most once in 3 seconds per order; within
+            //   that time the customer sees the waiting page without a gateway request.
+            // The signed customer return and the server notification carry the same signature: each
+            // has a slot of its own, so that a return waiting for the bank does not push the
+            // notification to 503.
+            // The repeated request of a return (shown=1, see showNeutral) comes right after the
+            // first one asked the gateway: it waits for the 3 seconds once instead of showing the
+            // waiting page, and still asks the gateway at most once in 3 seconds.
+            if ($is_signed) {
+                $has_slot = $this->acquireCallbackSlot((int)$order_id, 'sig_' . ($is_callback ? 'n' : 'r') . '_' . substr(preg_replace('/[^0-9a-f]/', '', strtolower($this->requestField('control'))), 0, 16));
+            } else {
+                $has_slot = $this->acquireCallbackSlot((int)$order_id, 'owner');
+                if (!$has_slot && !empty($this->request->get['shown'])) {
+                    sleep(3);
+                    $has_slot = $this->acquireCallbackSlot((int)$order_id, 'owner');
                 }
+            }
+            if (!$has_slot) {
+                if ($is_owner) {
+                    $this->showWaiting((int)$order_id, $wait);
+                } else {
+                    $this->showNeutral((int)$order_id, true, !$is_callback);
+                }
+                return;
             }
 
             // A signed notification may bring the gateway id of a card sale whose answer was lost;
@@ -662,12 +702,11 @@ class Payneteasy extends Controller {
             // older than the attempts checked for the order
             $notified_id = '';
             $notified_resolution = '';
-            $flag = $this->request->get['callback'] ?? '';
             $is_notification = false;
             $waiting = false;
-            if ($this->isSignedNotification((int)$order_id)) {
+            if ($is_signed) {
                 $notified_id = $this->requestField('orderid');
-                $is_notification = !$is_owner && is_scalar($flag) && (string)$flag === '1';
+                $is_notification = $is_callback;
                 // A failed status request throws: the notification is answered with 503 (catch below)
                 $notified_resolution = $this->adoptCallbackAttempt((int)$order_id, $payneteasy, (string)$action_url);
                 if ($is_notification && in_array($notified_resolution, ['foreign', 'unclear'], true)) {
@@ -680,7 +719,7 @@ class Payneteasy extends Controller {
                         $this->response->addHeader(($this->request->server['SERVER_PROTOCOL'] ?? 'HTTP/1.1') . ' 503 Service Unavailable');
                         $this->response->addHeader('Retry-After: 60');
                     }
-                    $this->showNeutral((int)$order_id);
+                    $this->showNeutral((int)$order_id, false, !$is_callback);
                     return;
                 }
             } elseif ($is_owner) {
@@ -697,11 +736,15 @@ class Payneteasy extends Controller {
             $response = $this->getPaymentStatus((int)$order_id, $payneteasy, $action_url, $order_info, $notified_id);
 
             // The customer is waiting: if the bank has not answered yet and there is no
-            // 3-D Secure page to show, ask again a few times before showing the result
-            for ($attempt = 0; $is_owner && $attempt < 5 && trim((string)($response['status'] ?? '')) === 'processing' && empty($response['html']); $attempt++) {
-                sleep(1);
+            // 3-D Secure page to show, ask again a few times before showing the result,
+            // not more often than once in 3 seconds (rule 3 of 23.12)
+            for ($attempt = 0; $is_owner && $attempt < 2 && trim((string)($response['status'] ?? '')) === 'processing' && empty($response['html']); $attempt++) {
+                sleep(3);
+                $this->renewCallbackSlot();
                 $response = $this->getPaymentStatus((int)$order_id, $payneteasy, $action_url, $order_info, $notified_id);
             }
+            // The 3 seconds of the slot run from the end of the last gateway request
+            $this->renewCallbackSlot();
 
             // The customer return and the gateway notification come together: the order
             // is read and changed by one request at a time
@@ -744,9 +787,12 @@ class Payneteasy extends Controller {
                     $response = ['status' => 'unknown', '_unreadable' => true] + array_intersect_key($response, array_flip(['_reversed', '_unreadable_ids', '_notified_status', '_approved_ids']));
                 }
             }
+            $three_d_shown = false;
             if ($is_owner && $this->config->get('payment_payneteasy_three_d_secure') == true) {
-                if (isset($response['html']))
+                if (isset($response['html'])) {
                     echo $response['html'];
+                    $three_d_shown = true;
+                }
             }
 
             if (trim((string)($response['status'] ?? '')) == 'approved') {
@@ -820,7 +866,7 @@ class Payneteasy extends Controller {
                 $data['text_message'] = $this->language->get(($response['status'] ?? '') === 'unknown' ? 'text_unknown' : 'text_processing');
                 // The page asks again in a while
                 if ($is_owner) {
-                    $this->response->addHeader('Refresh: 10; url=' . str_replace('&amp;', '&', $this->url->link('extension/payneteasy/payment/payneteasy.callback')) . '&orderId=' . (int)$order_id);
+                    $this->response->addHeader('Refresh: 10; url=' . str_replace('&amp;', '&', $this->resultUrl((int)$order_id)));
                 }
             } elseif (!in_array(trim((string)($response['status'] ?? '')), ['declined', 'filtered', 'error'], true)) {
                 // No usable status (the gateway answered about something else, a mark whose found
@@ -850,6 +896,12 @@ class Payneteasy extends Controller {
             
             if ($is_owner && $waiting) {
                 $this->showWaiting((int)$order_id, $wait + 1);
+            } elseif ($is_owner && $session_order_id !== (int)$order_id && empty($this->request->get['shown']) && !$three_d_shown) {
+                // The customer is known only by the return token: the gateway returns the customer
+                // with a cross-site POST, which carries no session cookie. The order is processed;
+                // the page is reloaded once from the shop's own page (with the token and shown=1),
+                // which carries the cookie, so that the result page empties the cart of the order.
+                $this->showNeutral((int)$order_id, false, true);
             } elseif ($is_owner) {
                 $this->showSuccess($data);
             } else {
@@ -869,7 +921,7 @@ class Payneteasy extends Controller {
                     $this->response->addHeader(($this->request->server['SERVER_PROTOCOL'] ?? 'HTTP/1.1') . ' 503 Service Unavailable');
                     $this->response->addHeader('Retry-After: 60');
                 }
-                $this->showNeutral((int)$order_id);
+                $this->showNeutral((int)$order_id, false, !$is_callback);
             }
         } catch (\Throwable $e) {
             $this->log->write("Paynet Pay Error: " . $e->getMessage());
@@ -892,7 +944,7 @@ class Payneteasy extends Controller {
                 // the gateway repeats the notification
                 $this->response->addHeader(($this->request->server['SERVER_PROTOCOL'] ?? 'HTTP/1.1') . ' 503 Service Unavailable');
                 $this->response->addHeader('Retry-After: 60');
-                $this->showNeutral((int)$order_id);
+                $this->showNeutral((int)$order_id, false, $is_signed && !$is_callback);
             }
         } finally {
             if ($has_order_lock) {
@@ -907,6 +959,86 @@ class Payneteasy extends Controller {
         if ($redirect !== '') {
             $this->response->redirect($redirect);
         }
+    }
+
+    /**
+     * Return token of the order (rule 2 of 23.12): the first 32 hex digits of
+     * HMAC-SHA256("return:" + order number) with the control key. Nothing is stored; a new control
+     * key makes old tokens invalid. '' without a control key.
+     */
+    private function returnToken(int $order_id): string {
+        $key = trim((string)$this->config->get('payment_payneteasy_control_key'));
+
+        return $key !== '' && $order_id > 0 ? substr(hash_hmac('sha256', 'return:' . $order_id, $key), 0, 32) : '';
+    }
+
+    /**
+     * True if the address of the request carries the valid return token of the order
+     */
+    private function isReturnTokenValid(int $order_id): bool {
+        $token = $this->request->get['rt'] ?? '';
+        if (!is_string($token) || preg_match('/^[0-9a-f]{32}$/', $token) !== 1) {
+            return false;
+        }
+        $expected = $this->returnToken($order_id);
+
+        return $expected !== '' && hash_equals($expected, $token);
+    }
+
+    /**
+     * Address of the result page of the order for the customer, with its return token
+     *
+     * @param int    $order_id Order id.
+     * @param string $extra    Further query parameters, starting with '&'.
+     * @return string
+     */
+    private function resultUrl(int $order_id, string $extra = ''): string {
+        $token = $this->returnToken($order_id);
+
+        return $this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id
+            . ($token !== '' ? '&rt=' . $token : '') . $extra;
+    }
+
+    /**
+     * Token of the payment form (rule 4 of 23.12): a random value kept in the session, one per
+     * session, so that forms in several tabs stay valid
+     */
+    private function formToken(): string {
+        $token = $this->session->data['payneteasy_form_token'] ?? '';
+        if (!is_string($token) || preg_match('/^[0-9a-f]{32}$/', $token) !== 1) {
+            $token = bin2hex(random_bytes(16));
+            $this->session->data['payneteasy_form_token'] = $token;
+        }
+
+        return $token;
+    }
+
+    /**
+     * True if the request is a POST with the form token of the session
+     */
+    private function isFormTokenValid(): bool {
+        $method = $this->request->server['REQUEST_METHOD'] ?? '';
+        if (!is_string($method) || strtoupper($method) !== 'POST') {
+            return false;
+        }
+        $expected = $this->session->data['payneteasy_form_token'] ?? '';
+        $sent = $this->request->post['payneteasy_token'] ?? '';
+
+        return is_string($expected) && preg_match('/^[0-9a-f]{32}$/', $expected) === 1
+            && is_string($sent) && hash_equals($expected, $sent);
+    }
+
+    /**
+     * The answer to a result request that is neither signed by the gateway nor made by the customer
+     * of the order (no valid return token, not the order of the session): the same for any order
+     * number, given before the order is read. The browser goes to the home page; no lock, no
+     * gateway request, no database write.
+     */
+    private function answerOutsider(int $order_id): void {
+        if ($this->config->get('payment_payneteasy_logging')) {
+            $this->logger->write('callback: a request of order ' . $order_id . ' without a signature or a return token was sent to the home page');
+        }
+        $this->response->redirect($this->url->link('common/home', 'language=' . $this->config->get('config_language')));
     }
 
     /**
@@ -1183,10 +1315,11 @@ class Payneteasy extends Controller {
     }
 
     /**
-     * Limits the gateway requests caused by requests without the customer's session:
-     * one request per order at a time and not more often than once in 3 seconds.
+     * Limits the gateway requests of one kind per order (the customer's requests, or one signed
+     * request by its signature): one request at a time and not more often than once in 3 seconds.
      *
-     * @param int $order_id Order id.
+     * @param int    $order_id Order id.
+     * @param string $kind     'owner', or 'sig_' and the start of the signature.
      * @return bool False, if the request must not ask the gateway now.
      */
     private function acquireCallbackSlot(int $order_id, string $kind = ''): bool {
@@ -1205,8 +1338,18 @@ class Payneteasy extends Controller {
             return false;
         }
         $this->cache->set($key, (string)time(), 60);
+        $this->slot_key = $key;
 
         return true;
+    }
+
+    /**
+     * The slot taken by acquireCallbackSlot() asks the gateway again now: its 3 seconds start anew
+     */
+    private function renewCallbackSlot(): void {
+        if ($this->slot_key !== '') {
+            $this->cache->set($this->slot_key, (string)time(), 60);
+        }
     }
 
     /**
@@ -1243,20 +1386,30 @@ class Payneteasy extends Controller {
      * address once more: a return from the payment page comes without the session
      * cookie, the repeated request from the shop's own page carries it.
      *
-     * @param int  $order_id  Order id, 0 if unknown.
-     * @param bool $throttled True, if the gateway was not asked because of the limit.
+     * A return signed by the gateway (not the server notification) comes from the customer's browser:
+     * the repeated request gets the return token of the order, so that a customer whose session
+     * cookie did not come (orders started before the token) sees the result.
+     *
+     * @param int  $order_id   Order id, 0 if unknown.
+     * @param bool $throttled  True, if the gateway was not asked because the same signed request came
+     *                         less than 3 seconds ago (503 with Retry-After).
+     * @param bool $with_token True for a signed customer return: the repeated request carries the
+     *                         return token.
      * @return void
      */
-    private function showNeutral(int $order_id, bool $throttled = false): void {
+    private function showNeutral(int $order_id, bool $throttled = false, bool $with_token = false): void {
         $this->load->language('extension/payneteasy/payment/payneteasy');
 
         if ($throttled) {
-            $this->response->addHeader(($this->request->server['SERVER_PROTOCOL'] ?? 'HTTP/1.1') . ' 429 Too Many Requests');
+            $this->response->addHeader(($this->request->server['SERVER_PROTOCOL'] ?? 'HTTP/1.1') . ' 503 Service Unavailable');
             $this->response->addHeader('Retry-After: 5');
         }
 
         if ($order_id > 0 && empty($this->request->get['shown'])) {
-            $url = htmlspecialchars(str_replace('&amp;', '&', $this->url->link('extension/payneteasy/payment/payneteasy.callback')) . '&orderId=' . $order_id . '&shown=1', ENT_QUOTES, 'UTF-8');
+            $repeat = $with_token
+                ? $this->resultUrl($order_id, '&shown=1')
+                : $this->url->link('extension/payneteasy/payment/payneteasy.callback') . '&orderId=' . $order_id . '&shown=1';
+            $url = htmlspecialchars(str_replace('&amp;', '&', $repeat), ENT_QUOTES, 'UTF-8');
             $text = htmlspecialchars($this->language->get('text_neutral'), ENT_QUOTES, 'UTF-8');
             $this->response->addHeader('Cache-Control: no-store');
             $this->response->setOutput('<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=' . $url . '"><title></title></head><body><p>' . $text . '</p><p><a href="' . $url . '">' . htmlspecialchars($this->language->get('button_continue'), ENT_QUOTES, 'UTF-8') . '</a></p></body></html>');
