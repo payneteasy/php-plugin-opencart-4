@@ -176,6 +176,18 @@ class Payneteasy extends Controller {
                 return;
             }
 
+            // An earlier order of this session was placed with a payment result that is not known
+            // (placeForMerchant), and OpenCart may have started this new order for the next checkout: no new
+            // sale while the earlier one is not settled, the customer gets the "result not known" page
+            if ($this->placedOrderPending((int)$order_id)) {
+                $this->logger->write('confirm: the payment of order ' . (int)$order_id . ' was not started: an earlier order of the session with a payment result that is not known is not settled yet');
+                $this->showSuccess([
+                    'heading_title' => $this->language->get('heading_title_processing'),
+                    'text_message' => $this->language->get('text_unknown'),
+                ]);
+                return;
+            }
+
             // A double click or a repeated confirm must not start a second sale the
             // customer could pay as well: the order is locked while it is checked and sent
             $sale_lock = $this->db->escape($this->orderLockName((int)$order_id));
@@ -307,9 +319,10 @@ class Payneteasy extends Controller {
             $paynet_id = preg_replace('/[^0-9]/', '', (string)($reversed['id'] ?? ''));
             $type = preg_replace('/[^a-z_-]/', '', strtolower((string)($reversed['type'] ?? '')));
             $status = preg_replace('/[^a-z_-]/', '', strtolower((string)($reversed['status'] ?? '')));
-            // The note keeps the status the order has: an order that is not placed yet (status 0)
-            // stays not placed (a status above 0 would place it: stock, e-mails). Such an order is
-            // not listed in the admin panel, so the note also goes to the module log.
+            // The note keeps the status the order has. An order that is not placed yet (status 0) is
+            // not listed in the admin panel: the customer's own request places it afterwards
+            // (placeForMerchant), a request of the gateway alone does not, so the note also goes to
+            // the module log.
             if (!(int)$order_info['order_status_id']) {
                 $this->logger->write('PaynetEasy: order ' . $order_id . ', payment ' . $paynet_id . ' has the operation "' . $type . '" with the status "' . $status . '"; the order was not changed');
             }
@@ -320,8 +333,9 @@ class Payneteasy extends Controller {
 
     /**
      * One merchant note about an attempt whose status the gateway did not report. The note keeps the
-     * status the order has: an order that is not placed yet (status 0) stays not placed. Such an
-     * order is not listed in the admin panel, so the note also goes to the module log.
+     * status the order has. An order that is not placed yet (status 0) is not listed in the admin
+     * panel: the customer's own request places it afterwards (placeForMerchant), a request of the
+     * gateway alone does not, so the note also goes to the module log.
      */
     private function noteUnreadableAttempt(int $order_id, int $order_status_id, string $paynet_order_id): void {
         $paynet_id = preg_replace('/[^0-9]/', '', $paynet_order_id);
@@ -329,6 +343,111 @@ class Payneteasy extends Controller {
             $this->logger->write('PaynetEasy: order ' . $order_id . ', the gateway did not report the status of the payment ' . $paynet_id . '; no new payment is started for the order');
         }
         $this->addOrderNote($order_id, $order_status_id, 'PaynetEasy: the gateway did not report the status of the payment ' . $paynet_id . '; no new payment is started for the order. Check the payment in the PaynetEasy merchant interface.');
+    }
+
+    /**
+     * Lists an order whose payment result is not known while an attempt may be paid: an order that
+     * is not placed yet (status 0) gets the default order status of the shop, with a merchant note.
+     * Orders with status 0 are not listed in the admin panel, while the customer is told that the
+     * store will check the payment. OpenCart places the order (the customer gets the order e-mail,
+     * stock may be subtracted). It is not a payment: the order is not marked as paid. An order that
+     * has a status is not changed. Called under the order lock, for the customer's own requests.
+     */
+    private function placeForMerchant(int $order_id): void {
+        $default_status = (int)$this->config->get('config_order_status_id');
+        // The order as it is now: notes written before may have changed it
+        $current = $this->model_checkout_order->getOrder($order_id);
+        if (!$default_status || !$current || (int)$current['order_status_id']) {
+            return;
+        }
+        // Only orders still paid with this method (as in callback)
+        $payment_code = $current['payment_method']['code'] ?? ($current['payment_code'] ?? '');
+        if (strpos((string)$payment_code, 'payneteasy') !== 0) {
+            return;
+        }
+        // The note goes with the history entry that places the order (a fixed text: once per order)
+        $this->addOrderNote($order_id, $default_status, 'PaynetEasy: the payment result of this order is not known, and the payment may have been made. The order got the default status so that it is listed; it is not marked as paid. Check the payment in the PaynetEasy merchant interface before any action with the order.');
+        // The note was there already (the order went back to status 0 since): placed without it
+        $current = $this->model_checkout_order->getOrder($order_id);
+        if ($current && !(int)$current['order_status_id']) {
+            $this->model_checkout_order->addHistory($order_id, $default_status);
+            $current = $this->model_checkout_order->getOrder($order_id);
+        }
+        // The customer's own session (not a return known only by the token): OpenCart does not edit
+        // a placed order, and depending on the core version the next checkout of the same cart may get
+        // a new order without attempts (4.1.0.4 keeps the placed order in the session). The confirm
+        // keeps such a new order from a new sale while this one is not settled (see placedOrderPending).
+        if ($current && (int)$current['order_status_id'] === $default_status
+            && (int)($this->session->data['order_id'] ?? 0) === $order_id) {
+            $this->session->data['payneteasy_placed'] = ['order_id' => $order_id, 'time' => time()];
+        }
+    }
+
+    /**
+     * True if this session has another order placed by placeForMerchant that is not settled yet:
+     * it still has the default order status (not paid, not back to 0 after a decline, not changed
+     * by the merchant) and was placed less than MARKER_EXPIRY_SECONDS (30 minutes) ago. A new
+     * order of the same session then gets no new sale: the earlier payment may have been made.
+     * The placed order itself is not blocked. An entry that no longer applies is removed.
+     */
+    private function placedOrderPending(int $order_id): bool {
+        $placed = $this->session->data['payneteasy_placed'] ?? null;
+        if (!is_array($placed)) {
+            return false;
+        }
+        $placed_id = (int)($placed['order_id'] ?? 0);
+        if ($placed_id === $order_id) {
+            // The placed order itself may be paid; the entry stays for a later order of the session
+            return false;
+        }
+        $placed_info = $placed_id > 0 && time() - (int)($placed['time'] ?? 0) < self::MARKER_EXPIRY_SECONDS
+            ? $this->model_checkout_order->getOrder($placed_id)
+            : null;
+        if (!$placed_info || (int)$placed_info['order_status_id'] !== (int)$this->config->get('config_order_status_id')) {
+            unset($this->session->data['payneteasy_placed']);
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * The final "result not known" page after the waiting page could not check the result (for
+     * example the order stayed busy or the database failed): one merchant note (a fixed text: once
+     * per order, not per refresh), and an order that is not placed yet is listed (placeForMerchant):
+     * the order has an attempt whose result may be a payment. The order is changed only under its
+     * lock (a request that holds it may be applying a payment); when the lock is not free within a
+     * few seconds, only the module log gets the note. Errors go to the log only.
+     */
+    private function noteUncheckedResult(int $order_id, bool $has_order_lock): void {
+        $lock = $this->db->escape($this->orderLockName($order_id));
+        $own_lock = false;
+        try {
+            if (!$has_order_lock) {
+                $own_lock = (int)($this->db->query("SELECT GET_LOCK('" . $lock . "', 5) AS `locked`")->row['locked'] ?? 0) === 1;
+                if (!$own_lock) {
+                    $this->logger->write('PaynetEasy: order ' . $order_id . ', the payment result could not be checked and the order is busy; no note was written. Check the payment in the PaynetEasy merchant interface.');
+                    return;
+                }
+            }
+            $this->load->model('checkout/order');
+            $order_info = $this->model_checkout_order->getOrder($order_id);
+            // Only orders paid with this method (as in callback)
+            $payment_code = $order_info ? ($order_info['payment_method']['code'] ?? ($order_info['payment_code'] ?? '')) : '';
+            if (strpos((string)$payment_code, 'payneteasy') !== 0) {
+                return;
+            }
+            // The note keeps the status the order has; placeForMerchant places an order that is not
+            // placed yet, with its own note
+            $this->addOrderNote($order_id, (int)$order_info['order_status_id'], 'PaynetEasy: the payment result of this order could not be checked. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order.');
+            $this->placeForMerchant($order_id);
+        } catch (\Throwable $e) {
+            $this->logger->write('PaynetEasy: order ' . $order_id . ', the note about the payment result that could not be checked was not written (' . get_class($e) . ')');
+        } finally {
+            if ($own_lock) {
+                $this->db->query("SELECT RELEASE_LOCK('" . $lock . "')");
+            }
+        }
     }
 
     /**
@@ -411,6 +530,12 @@ class Payneteasy extends Controller {
         if ($order_info && empty($payment_status['_transient'])) {
             foreach ((array)($payment_status['_unreadable_ids'] ?? []) as $unreadable_id) {
                 $this->noteUnreadableAttempt($order_id, (int)$order_info['order_status_id'], (string)$unreadable_id);
+            }
+            // An attempt that may be paid and no approval to apply: the order is listed for the
+            // merchant as on the result page (callback). The confirm runs under the order lock.
+            if ($status !== 'approved'
+                && (!empty($payment_status['_unreadable_ids']) || !empty($payment_status['_unreadable']) || $status === 'reversed')) {
+                $this->placeForMerchant($order_id);
             }
         }
 
@@ -607,6 +732,8 @@ class Payneteasy extends Controller {
         $has_order_lock = false;
         $redirect = '';
         $data = [];
+        // The last result of the gateway lookup of this request, also for the catch below
+        $last_lookup = null;
         // Round of the waiting page (see showWaiting)
         $wait = $this->request->get['wait'] ?? 0;
         $wait = is_scalar($wait) ? max(0, min(1000, (int)$wait)) : 0;
@@ -734,6 +861,7 @@ class Payneteasy extends Controller {
             }
 
             $response = $this->getPaymentStatus((int)$order_id, $payneteasy, $action_url, $order_info, $notified_id);
+            $last_lookup = $response;
 
             // The customer is waiting: if the bank has not answered yet and there is no
             // 3-D Secure page to show, ask again a few times before showing the result,
@@ -742,6 +870,7 @@ class Payneteasy extends Controller {
                 sleep(3);
                 $this->renewCallbackSlot();
                 $response = $this->getPaymentStatus((int)$order_id, $payneteasy, $action_url, $order_info, $notified_id);
+                $last_lookup = $response;
             }
             // The 3 seconds of the slot run from the end of the last gateway request
             $this->renewCallbackSlot();
@@ -879,6 +1008,16 @@ class Payneteasy extends Controller {
                     foreach ((array)($response['_unreadable_ids'] ?? []) as $unreadable_id) {
                         $this->noteUnreadableAttempt((int)$order_id, (int)$order_info['order_status_id'], (string)$unreadable_id);
                     }
+                    // An attempt that may be paid (a status the gateway did not report, a mark whose
+                    // found sale did not match the order, a card sale that does not match the order, an
+                    // approved refund, chargeback or cancellation): the customer is told that the store
+                    // will check the payment, so an order that is not placed yet gets the default status
+                    // and is listed in the admin panel with the note. A result without such an attempt
+                    // (no attempt at all, another answer) does not place the order.
+                    if (!empty($response['_unreadable_ids']) || !empty($response['_unreadable'])
+                        || trim((string)($response['status'] ?? '')) === 'reversed') {
+                        $this->placeForMerchant((int)$order_id);
+                    }
                 }
                 $data['heading_title'] = $this->language->get('heading_title_processing');
                 $data['text_message'] = $this->language->get('text_unknown');
@@ -931,7 +1070,16 @@ class Payneteasy extends Controller {
                 // waiting page asks again a limited number of times.
                 $this->showWaiting((int)$order_id, $wait + 1);
             } elseif ($is_owner && $this->hasAttempt((int)$order_id)) {
-                // Asked enough times: the fixed "result not known" page
+                // Asked enough times: the fixed "result not known" page. The result of the attempt
+                // may be a payment: the merchant gets one note, and an order that is not placed yet
+                // is listed (see noteUncheckedResult). Not when the lookup of this request found only
+                // confirmed declines (nothing unreadable, approved or held): that is not a payment.
+                $confirmed_decline = is_array($last_lookup)
+                    && in_array(trim((string)($last_lookup['status'] ?? '')), ['declined', 'filtered', 'error'], true)
+                    && empty($last_lookup['_unreadable_ids']) && empty($last_lookup['_reversed']) && empty($last_lookup['_approved_ids']);
+                if (!$confirmed_decline) {
+                    $this->noteUncheckedResult((int)$order_id, $has_order_lock);
+                }
                 $this->load->language('extension/payneteasy/payment/payneteasy');
                 $this->showSuccess([
                     'heading_title' => $this->language->get('heading_title_processing'),
