@@ -177,7 +177,7 @@ class Payneteasy extends Controller {
             }
 
             // An earlier order of this session was placed with a payment result that is not known
-            // (placeForMerchant), and OpenCart may have started this new order for the next checkout: no new
+            // (rememberPlacedOrder), and OpenCart may have started this new order for the next checkout: no new
             // sale while the earlier one is not settled, the customer gets the "result not known" page
             if ($this->placedOrderPending((int)$order_id)) {
                 $this->logger->write('confirm: the payment of order ' . (int)$order_id . ' was not started: an earlier order of the session with a payment result that is not known is not settled yet');
@@ -373,18 +373,44 @@ class Payneteasy extends Controller {
             $this->model_checkout_order->addHistory($order_id, $default_status);
             $current = $this->model_checkout_order->getOrder($order_id);
         }
-        // The customer's own session (not a return known only by the token): OpenCart does not edit
-        // a placed order, and depending on the core version the next checkout of the same cart may get
-        // a new order without attempts (4.1.0.4 keeps the placed order in the session). The confirm
-        // keeps such a new order from a new sale while this one is not settled (see placedOrderPending).
-        if ($current && (int)$current['order_status_id'] === $default_status
-            && (int)($this->session->data['order_id'] ?? 0) === $order_id) {
-            $this->session->data['payneteasy_placed'] = ['order_id' => $order_id, 'time' => time()];
+        $this->rememberPlacedOrder($order_id);
+    }
+
+    /**
+     * Remembers in the customer's own session (not a return known only by the token) an order that
+     * was placed with the default status while its payment may have been made: a sale without an
+     * answer, a payment in progress, a result that is not known. OpenCart does not edit a placed
+     * order, and depending on the core version the next checkout of the same cart may get a new
+     * order without attempts (4.1.0.4 keeps the placed order in the session). The confirm keeps such
+     * a new order from a new sale while this one is not settled (see placedOrderPending).
+     */
+    private function rememberPlacedOrder(int $order_id): void {
+        $default_status = (int)$this->config->get('config_order_status_id');
+        if (!$default_status || (int)($this->session->data['order_id'] ?? 0) !== $order_id) {
+            return;
+        }
+        $current = $this->model_checkout_order->getOrder($order_id);
+        if ($current && (int)$current['order_status_id'] === $default_status) {
+            // The 30 minutes run from the first time the order was remembered, not from every refresh
+            $placed = $this->session->data['payneteasy_placed'] ?? null;
+            $since = is_array($placed) && (int)($placed['order_id'] ?? 0) === $order_id ? (int)($placed['time'] ?? 0) : 0;
+            $this->session->data['payneteasy_placed'] = ['order_id' => $order_id, 'time' => $since > 0 ? $since : time()];
         }
     }
 
     /**
-     * True if this session has another order placed by placeForMerchant that is not settled yet:
+     * The order is paid: the session no longer keeps a new order from a sale because of it (also
+     * when the end status of the shop equals its default status)
+     */
+    private function forgetPlacedOrder(int $order_id): void {
+        $placed = $this->session->data['payneteasy_placed'] ?? null;
+        if (is_array($placed) && (int)($placed['order_id'] ?? 0) === $order_id) {
+            unset($this->session->data['payneteasy_placed']);
+        }
+    }
+
+    /**
+     * True if this session has another order placed as possibly paid (see rememberPlacedOrder) that is not settled yet:
      * it still has the default order status (not paid, not back to 0 after a decline, not changed
      * by the merchant) and was placed less than MARKER_EXPIRY_SECONDS (30 minutes) ago. A new
      * order of the same session then gets no new sale: the earlier payment may have been made.
@@ -397,7 +423,13 @@ class Payneteasy extends Controller {
         }
         $placed_id = (int)($placed['order_id'] ?? 0);
         if ($placed_id === $order_id) {
-            // The placed order itself may be paid; the entry stays for a later order of the session
+            // The placed order itself may be paid; the entry stays for a later order of the session.
+            // An entry of an order that is no longer placed as possibly paid (declined back to "not
+            // placed", paid) is removed: a new placement starts its own 30 minutes.
+            $own = $this->model_checkout_order->getOrder($order_id);
+            if (!$own || (int)$own['order_status_id'] !== (int)$this->config->get('config_order_status_id')) {
+                unset($this->session->data['payneteasy_placed']);
+            }
             return false;
         }
         $placed_info = $placed_id > 0 && time() - (int)($placed['time'] ?? 0) < self::MARKER_EXPIRY_SECONDS
@@ -671,6 +703,8 @@ class Payneteasy extends Controller {
                     $this->logger->write('confirm: no answer to the card sale of order ' . (int)$order_id . ', the result is not known: ' . $e->getMessage());
                     try {
                         $this->addOrderNote((int)$order_id, (int)$order_info['order_status_id'] ?: (int)$this->config->get('config_order_status_id'), 'PaynetEasy: no answer to the card payment request. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order.');
+                        // The order is placed now: a new order of the session gets no new sale meanwhile
+                        $this->rememberPlacedOrder((int)$order_id);
                     } catch (\Throwable $note_error) {
                         // The mark is the record; the note is for the merchant
                     }
@@ -962,6 +996,11 @@ class Payneteasy extends Controller {
                     // An order that is not placed yet is not listed in the admin panel:
                     // it gets the pending status, so the merchant sees the note
                     $this->addOrderNote((int)$order_id, (int)$order_info['order_status_id'] ?: (int)$this->config->get('config_order_status_id'), 'PaynetEasy: payment ' . $this->paymentLabel($response) . ' was approved, but it does not match the order total. The order was not marked as paid, check the payment.');
+                    // The order is placed and the money was taken: a new order of the session gets no
+                    // new sale meanwhile
+                    if ($is_owner) {
+                        $this->rememberPlacedOrder((int)$order_id);
+                    }
                     // A final answer: the notification is not repeated. The customer is not told
                     // that the payment failed: the store checks it (no new payment is started)
                     $data = [
@@ -978,6 +1017,7 @@ class Payneteasy extends Controller {
                     if ((int)($this->session->data['order_id'] ?? 0) === (int)$order_id) {
                         $this->cart->clear();
                         unset($this->session->data['order_id']);
+                        $this->forgetPlacedOrder((int)$order_id);
                     }
                 }
             } elseif (trim((string)($response['status'] ?? '')) !== 'reversed'
@@ -993,6 +1033,7 @@ class Payneteasy extends Controller {
                 if ((int)($this->session->data['order_id'] ?? 0) === (int)$order_id) {
                     $this->cart->clear();
                     unset($this->session->data['order_id']);
+                    $this->forgetPlacedOrder((int)$order_id);
                 }
             } elseif ($is_owner && !empty($response['_transient']) && $wait < self::WAIT_ROUNDS) {
                 // The status request of the only open attempt failed just now: the customer waits on
@@ -1006,6 +1047,11 @@ class Payneteasy extends Controller {
                 // without the session must not place unpaid orders.
                 if ($is_owner && !(int)$order_info['order_status_id']) {
                     $this->model_checkout_order->addHistory($order_id, (int)$this->config->get('config_order_status_id'));
+                }
+                // A placed order whose payment may still be made: a new order of the session gets no
+                // new sale meanwhile (also when it was placed by an earlier request)
+                if ($is_owner) {
+                    $this->rememberPlacedOrder((int)$order_id);
                 }
                 $data['heading_title'] = $this->language->get('heading_title_processing');
                 $data['text_message'] = $this->language->get(($response['status'] ?? '') === 'unknown' ? 'text_unknown' : 'text_processing');
