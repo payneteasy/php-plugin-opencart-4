@@ -860,6 +860,11 @@ class Payneteasy extends Controller {
                 }
             }
 
+            // The gateway is asked before the order lock is taken: the attempts of the order are
+            // compared under the lock, so that a decline read before a parallel change (a new
+            // attempt) is not applied
+            $fingerprint = $this->paymentsFingerprint((int)$order_id);
+
             $response = $this->getPaymentStatus((int)$order_id, $payneteasy, $action_url, $order_info, $notified_id);
             $last_lookup = $response;
 
@@ -889,6 +894,17 @@ class Payneteasy extends Controller {
             $order_info = $this->model_checkout_order->getOrder($order_id);
             if (!$order_info) {
                 throw new \Exception($this->language->get('error_order_not_found'));
+            }
+
+            // A decline read before another request changed the attempts of the order (a new
+            // attempt, a gateway id attached to a mark) may be about an older attempt: it is not
+            // applied, so that the order does not go back to "not placed" while the new attempt may
+            // be paid. The customer waits (the waiting page asks again), a notification gets 503
+            // and comes again (catch below). Other results are checked against the order as it is
+            // now (below).
+            if (in_array(trim((string)($response['status'] ?? '')), ['declined', 'filtered', 'error'], true)
+                && $this->paymentsFingerprint((int)$order_id) !== $fingerprint) {
+                throw new \Exception('The payments of the order changed while the gateway was asked');
             }
 
             // The payment of a signed notification was not applied to the order: one merchant note,
@@ -1888,6 +1904,19 @@ class Payneteasy extends Controller {
         return $result;
     }
 
+
+    /**
+     * Fingerprint of the payment attempts of the order (without the hold flag, which the status
+     * lookup of this request writes itself). A change of the order status alone is not counted:
+     * a paid order is not set back by a decline (see the end status check), and two declines
+     * of the same attempt change nothing.
+     */
+    private function paymentsFingerprint(int $order_id): string {
+        $this->ensurePaymentsTable();
+        $rows = $this->db->query("SELECT id, paynet_order_id, created, redirect_url, amount, currency FROM " . DB_PREFIX . "payneteasy_payments WHERE merchant_order_id = '" . $order_id . "' ORDER BY id")->rows;
+
+        return sha1(serialize($rows));
+    }
 
     /**
      * True if an attempt is for the current amount and currency of the order: by the amount of the
